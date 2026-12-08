@@ -337,10 +337,14 @@ The mockups in `docs/PLAN/` predate the switch to push and the new name. The sig
 
 **M3 Push and send**
 
-- [ ] `push`: Tailscale check, Funnel started as a foreground child (or an existing `--bg` Funnel reused), webhook listener, certificate warm-up, subscription with retry, renewal every 45 minutes, lifecycle notifications
-- [ ] Sleep handling through logind, and the once-a-minute Tailscale check, both followed by a catch-up sync
-- [ ] Debounced per-chat fetch on notifications; fetch new chats on first sight
-- [ ] Unit tests for the listener: validation reply, wrong path, wrong `clientState`, oversized body, malformed IDs
+Live updates were built before M2, since the subscription was the last open question about the tenant.
+
+- [x] `push`: Tailscale check, Funnel started as a foreground child (or an existing `--bg` Funnel reused), webhook listener, certificate warm-up, subscription with retry, renewal every 45 minutes (sooner if Graph grants less), lifecycle notifications
+- [x] Sleep handling through logind, and the once-a-minute Tailscale check; both start over and ask for a catch-up sync (the sync itself comes with M2)
+- [x] Debounced per-chat fetch on notifications; fetch new chats on first sight
+- [x] Unit tests for the listener: validation reply, wrong path, wrong `clientState`, oversized body, malformed IDs; end-to-end tests with a fake `tailscale` and a fake Graph
+- [x] `comrade watch` prints new messages as they arrive, until the chat view takes over
+- [ ] Try it for real: `comrade watch`, then send yourself a message; check that it arrives within seconds, and again after the laptop wakes from sleep
 - [ ] Compose box with `tui-textarea`; send as HTML with escaped text and `<br>` for newlines
 - [ ] Mark chat read when opened
 - [ ] Desktop notifications for new messages in other chats

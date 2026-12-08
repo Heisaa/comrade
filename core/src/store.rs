@@ -428,6 +428,30 @@ pub fn chats(conn: &Connection) -> Result<Vec<ChatRow>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What to call a chat: its topic, or the other members' names.
+pub fn chat_title(conn: &Connection, chat_id: &str, my_user_id: Option<&str>) -> Result<String> {
+    let topic: Option<String> = conn
+        .query_row("SELECT topic FROM chats WHERE id = ?1", [chat_id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    if let Some(topic) = topic.filter(|t| !t.trim().is_empty()) {
+        return Ok(topic);
+    }
+    let names: Vec<String> = members(conn, chat_id)?
+        .into_iter()
+        .filter(|m| Some(m.user_id.as_str()) != my_user_id)
+        .filter_map(|m| m.display_name)
+        .collect();
+    Ok(match names.len() {
+        0 if chat_id == "48:notes" => "Notes to self".into(),
+        0 => "Chat".into(),
+        1..=3 => names.join(", "),
+        n => format!("{}, {} and {} others", names[0], names[1], n - 2),
+    })
+}
+
 pub fn chat_exists(conn: &Connection, chat_id: &str) -> Result<bool> {
     Ok(conn
         .query_row("SELECT 1 FROM chats WHERE id = ?1", [chat_id], |_| Ok(()))
@@ -510,7 +534,10 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
              WHERE excluded.modified_at >= messages.modified_at",
         )?;
         let mut cursor = tx.prepare_cached(
-            "UPDATE chats SET msg_cursor = MAX(COALESCE(msg_cursor, ?2), ?2) WHERE id = ?1",
+            "UPDATE chats SET
+               msg_cursor = MAX(COALESCE(msg_cursor, ?2), ?2),
+               last_message_at = MAX(COALESCE(last_message_at, ?3), ?3)
+             WHERE id = ?1",
         )?;
         for m in messages {
             let attachments = (!m.attachments.is_empty())
@@ -531,7 +558,7 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                 attachments,
                 m.event_detail,
             ])?;
-            cursor.execute(params![m.chat_id, m.modified_at])?;
+            cursor.execute(params![m.chat_id, m.modified_at, m.created_at])?;
         }
     }
     tx.commit()?;
@@ -945,6 +972,49 @@ mod tests {
             .map(|m| m.display_name.unwrap())
             .collect();
         assert_eq!(names, ["Megan Bowen"]);
+    }
+
+    #[test]
+    fn titles() {
+        let mut c = conn();
+        let mut row = chat("g");
+        row.topic = Some("Release planning".into());
+        upsert_chat(&c, &row).unwrap();
+        assert_eq!(chat_title(&c, "g", None).unwrap(), "Release planning");
+
+        upsert_chat(&c, &chat("one")).unwrap();
+        let member = |id: &str, name: &str| MemberRow {
+            user_id: id.into(),
+            display_name: Some(name.into()),
+            email: None,
+        };
+        set_members(
+            &mut c,
+            "one",
+            &[member("me", "Megan"), member("u2", "Robin")],
+        )
+        .unwrap();
+        assert_eq!(chat_title(&c, "one", Some("me")).unwrap(), "Robin");
+
+        upsert_chat(&c, &chat("big")).unwrap();
+        let many: Vec<_> = ["A", "B", "C", "D", "E"]
+            .iter()
+            .map(|n| member(n, n))
+            .collect();
+        set_members(&mut c, "big", &many).unwrap();
+        assert_eq!(chat_title(&c, "big", None).unwrap(), "A, B and 3 others");
+    }
+
+    #[test]
+    fn new_messages_move_last_message_at() {
+        let mut c = conn();
+        let mut row = chat("c");
+        row.last_message_at = Some(100);
+        upsert_chat(&c, &row).unwrap();
+        upsert_messages(&mut c, &[msg("c", "1", 50, 50, "older")]).unwrap();
+        assert_eq!(chats(&c).unwrap()[0].last_message_at, Some(100));
+        upsert_messages(&mut c, &[msg("c", "2", 200, 200, "newer")]).unwrap();
+        assert_eq!(chats(&c).unwrap()[0].last_message_at, Some(200));
     }
 
     #[test]

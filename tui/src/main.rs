@@ -1,9 +1,11 @@
 //! `comrade`: the terminal client. Until the chat UI lands (M2) this is the
 //! setup and sign-in CLI.
 
+mod watch;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use clap::{Parser, Subcommand};
 use comrade_core::auth::{self, Auth, Endpoints, SecretStore, SignInMethod, SignInPrompt};
@@ -42,12 +44,30 @@ enum Command {
         #[arg(long)]
         device_code: bool,
     },
+    /// Print new messages as they arrive (live updates through Tailscale Funnel)
+    Watch,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// This machine's UTC offset, for showing times.
+static LOCAL_OFFSET: OnceLock<time::UtcOffset> = OnceLock::new();
+
+fn main() -> ExitCode {
+    // The offset can only be read safely while the process has one thread,
+    // so before the async runtime starts.
+    let _ =
+        LOCAL_OFFSET.set(time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC));
     let cli = Cli::parse();
-    match run(cli).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("comrade: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("comrade: {e}");
@@ -69,6 +89,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!(
                 "The chat view arrives in milestone M2. For now:\n\n  \
                  comrade check                    set up, sign in and test Graph access\n  \
+                 comrade watch                    print new messages as they arrive\n  \
                  comrade init                     change the app registration IDs\n  \
                  comrade login [--device-code]    sign in again\n  \
                  comrade logout                   forget the sign-in"
@@ -92,6 +113,14 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Command::Check { device_code }) => check(&paths, device_code).await,
+        Some(Command::Watch) => {
+            let app = App::open(&paths).await?;
+            if let Err(Error::AuthRequired(why)) = app.auth.access_token().await {
+                eprintln!("Sign-in needed ({why}).");
+                sign_in(&app.auth, false).await?;
+            }
+            watch::run(app, &paths).await
+        }
     }
 }
 

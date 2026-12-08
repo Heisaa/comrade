@@ -149,3 +149,25 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Request> {
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
+
+const TOKEN_OK: &str = r#"{"token_type":"Bearer","scope":"User.Read","expires_in":3599,"access_token":"AT","refresh_token":"RT"}"#;
+
+/// A Graph client whose API calls go to `server` under `/v1.0`, signed in
+/// through a separate token server that always succeeds.
+pub async fn test_graph(server: &TestServer, dir: &tempfile::TempDir) -> crate::graph::Graph {
+    use crate::auth::{Auth, Endpoints, SecretStore};
+    let tokens = TestServer::start(|_| Reply::json(200, TOKEN_OK)).await;
+    let secrets = SecretStore::file_only(&dir.path().join("refresh-token"));
+    secrets.save("RT0").await.unwrap();
+    let auth = Arc::new(Auth::new(
+        reqwest::Client::new(),
+        Endpoints::under(&tokens.url("")),
+        "client",
+        secrets,
+    ));
+    crate::graph::Graph::with_urls(
+        reqwest::Client::new(),
+        auth,
+        crate::graph::Urls::new(&server.url("/v1.0")),
+    )
+}

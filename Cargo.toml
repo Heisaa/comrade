@@ -11,6 +11,9 @@ publish = false
 
 [workspace.dependencies]
 comrade-core = { path = "core" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "tracing"] }
+futures-util = { version = "0.3", default-features = false }
+libc = "0.2"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 directories = "6"
@@ -26,10 +29,11 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "process"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 webbrowser = "1.2"
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }

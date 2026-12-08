@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 comrade-core.workspace = true
 clap.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

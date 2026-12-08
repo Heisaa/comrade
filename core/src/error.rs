@@ -43,6 +43,10 @@ pub enum Error {
     #[error("keyring error: {0}")]
     Keyring(#[from] keyring_core::Error),
 
+    /// Live updates can't run; the text says why and what to do.
+    #[error("{0}")]
+    Push(String),
+
     #[error("the cache thread has stopped")]
     StoreClosed,
 

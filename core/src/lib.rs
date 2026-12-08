@@ -9,7 +9,9 @@ pub mod config;
 pub mod graph;
 pub mod lock;
 pub mod paths;
+pub mod push;
 pub mod store;
+pub mod sync;
 pub mod timestamp;
 
 mod error;
