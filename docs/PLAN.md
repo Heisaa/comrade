@@ -367,7 +367,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Highlight @mentions of you; unread count in the window title. Mentions of you (or `@everyone`) are drawn highlighted, unread ones put `@` in the chat list and "mentioned you" in the desktop notification, and the terminal title reads "(3) comrade" while three chats have unread messages
 - [x] Mark unread, synced through `markChatUnreadForUser`: `u` in the chat list toggles read and unread; in the messages it marks the chat unread and goes back to the list. The newest message from someone else becomes unread, as in the official clients
 - [x] Keybindings in the config file: `[keys]`, `[keys.compose]` and `[keys.search]` map actions to keys, replacing the defaults; the hints follow them, and mistakes stop comrade with a message before the TUI starts. `comrade init` now changes only the IDs in an existing config file, keeping your other settings
-- [x] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README: `packaging/arch/PKGBUILD` builds `comrade-git` from this checkout until there is a public repository. Its steps were run by hand on Debian, which has no makepkg (build, tests, package contents); not yet built with makepkg on Arch
+- [x] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README: `packaging/arch/PKGBUILD` builds `comrade-git` from this checkout until there is a public repository. makepkg's LTO flags broke the link on Arch (GCC bytecode in the bundled SQLite that rust-lld can't read), so it builds with `!lto`; checked by running its steps with Arch's build flags on Debian, which has no makepkg
 
 **M5 GPUI frontend**
 
