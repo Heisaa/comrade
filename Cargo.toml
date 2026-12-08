@@ -41,3 +41,8 @@ url = "2.5"
 webbrowser = "1.2"
 zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
+
+# A fifth smaller binary for about half a minute more build time.
+[profile.release]
+lto = "fat"
+codegen-units = 1
