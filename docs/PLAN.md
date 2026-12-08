@@ -344,7 +344,8 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Debounced per-chat fetch on notifications; fetch new chats on first sight
 - [x] Unit tests for the listener: validation reply, wrong path, wrong `clientState`, oversized body, malformed IDs; end-to-end tests with a fake `tailscale` and a fake Graph
 - [x] `comrade watch` prints new messages as they arrive, until the chat view takes over
-- [ ] Try it for real: `comrade watch`, then send yourself a message; check that it arrives within seconds, and again after the laptop wakes from sleep
+- [x] Try it for real: the tenant accepts the subscription, Graph validates the Funnel address, and a message from a colleague arrived in `comrade watch` (Dec 8, 2026). Messages in your "chat with yourself" send no notification
+- [ ] Try it after the laptop wakes from sleep
 - [ ] Compose box with `tui-textarea`; send as HTML with escaped text and `<br>` for newlines
 - [ ] Mark chat read when opened
 - [ ] Desktop notifications for new messages in other chats
@@ -375,7 +376,8 @@ The biggest risk is tenant policy, not code, so `comrade check` comes first.
 | Conditional Access blocks device code sign-in | No sign-in from SSH sessions | Browser sign-in (PKCE) is the default; device code is only for SSH |
 | Conditional Access requires a compliant or managed device | A custom client on Linux may not pass | `comrade check` on the real machine; if it fails, talk to IT |
 | Conditional Access sign-in frequency policy | Forced re-login every N hours | Nothing client-side; surface `AuthRequired` cleanly |
-| Tenant or Graph refuses the subscription | No live updates | M3 tests it; without it, the client updates only on start, on refresh and when you open a chat |
+| Tenant or Graph refuses the subscription | No live updates | Tested: accepted (Dec 8, 2026) |
+| Your "chat with yourself" sends no notifications | Notes to self don't appear live | Refresh that chat on catch-up sync and when you open it |
 | Tailscale down, signed out or Funnel off | No live updates | comrade starts Funnel itself and watches the child; once-a-minute local check; status bar shows it; catch-up sync when it's back; key expiry disabled for this machine |
 | Laptop sleep | Failed deliveries; Graph may delay notifications by 10 minutes | Delete the subscription before sleep, recreate it after resume |
 | First certificate slower than Graph's 10-second check | Subscription fails on first run | Warm up the certificate first; retry with backoff |

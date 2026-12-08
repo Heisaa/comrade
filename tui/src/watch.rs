@@ -55,6 +55,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
                 Some(PushEvent::ChatChanged { chat_id }) => {
                     match sync::fetch_chat_changes(&app.graph, &store, &chat_id).await {
                         Ok(rows) => {
+                            tracing::info!(changed = rows.len(), "fetched a chat's changes");
                             let (id, me) = (chat_id.clone(), my_id.clone());
                             let title = store
                                 .call(move |c| store::chat_title(c, &id, Some(&me)))
@@ -91,7 +92,7 @@ fn print_status(status: &PushStatus, last: Option<&PushStatus>) {
             "! Tailscale needs you to allow Funnel for this machine. Open:\n\n    {url}\n\n  comrade continues once it's approved."
         ),
         PushStatus::Live { public_url } => println!(
-            "✓ Live. Graph delivers notifications to {public_url}\n  Send yourself a Teams message, from your phone for example.\n"
+            "✓ Live. Graph delivers notifications to {public_url}\n  Try it: have someone message you, or write in one of your chats from your phone.\n  (Your \"chat with yourself\" doesn't send notifications.)\n"
         ),
         PushStatus::Down { reason } => {
             println!("✗ Live updates are down: {reason}\n  Retrying by itself…")

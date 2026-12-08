@@ -145,10 +145,18 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let Some(expected) = state.expected.read().expect("poisoned").clone() else {
+        tracing::info!(
+            bytes = body.len(),
+            "request while no subscription is active: 404"
+        );
         return StatusCode::NOT_FOUND.into_response();
     };
     if !constant_time_eq(&path, &expected.path) || !matches!(kind.as_str(), "notify" | "lifecycle")
     {
+        tracing::info!(
+            bytes = body.len(),
+            "request for an old or unknown path: 404"
+        );
         return StatusCode::NOT_FOUND.into_response();
     }
 
@@ -157,12 +165,22 @@ async fn handle(
         if token.len() > 4096 {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        tracing::info!(kind, "answered Graph's validation request");
         return ([(header::CONTENT_TYPE, "text/plain")], token.clone()).into_response();
     }
 
-    let Ok(collection) = serde_json::from_slice::<Collection>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let collection = match serde_json::from_slice::<Collection>(&body) {
+        Ok(collection) => collection,
+        Err(e) => {
+            tracing::warn!(
+                kind,
+                bytes = body.len(),
+                "unreadable notification body: {e}"
+            );
+            return StatusCode::BAD_REQUEST.into_response();
+        }
     };
+    let received = collection.value.len();
     let mut dropped = 0;
     for n in collection.value {
         let state_ok = n
@@ -201,6 +219,7 @@ async fn handle(
         };
         let _ = state.tx.send(incoming);
     }
+    tracing::info!(kind, received, dropped, "notifications from Graph");
     if dropped > 0 {
         tracing::warn!(dropped, "ignored notifications that failed the checks");
     }
