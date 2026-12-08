@@ -1,0 +1,18 @@
+[package]
+name = "comrade-slint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the prototypes stay out of comrade's build.
+[workspace]
+
+[dependencies]
+comrade-proto = { path = "../common" }
+slint = "=1.19.1"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[profile.release]
+strip = true

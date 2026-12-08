@@ -1,0 +1,30 @@
+[package]
+name = "comrade-iced"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the prototypes stay out of comrade's build.
+[workspace]
+
+[dependencies]
+comrade-proto = { path = "../common" }
+# Both renderers in one binary (ICED_BACKEND picks one at start), X11 and
+# Wayland, `lazy` for the message list, tokio for the timer, and `advanced`
+# to reach the font database. Without the default features: no theme
+# detection over D-Bus, which this window doesn't use, and no second thread
+# pool next to tokio's.
+iced = { version = "0.14.0", default-features = false, features = [
+    "advanced",
+    "wgpu",
+    "tiny-skia",
+    "x11",
+    "wayland",
+    "crisp",
+    "web-colors",
+    "lazy",
+    "tokio",
+] }
+
+[profile.release]
+strip = true

@@ -1,0 +1,265 @@
+// comrade's GUI prototype window in Slint 1.19; the spec is in ../README.md.
+//
+// Lists: both are std-widgets `ListView`s, which only instantiate the rows
+// on screen. Rows may differ in height: Slint measures the rows it builds
+// and estimates the rest, so the scroll bar is approximate.
+//
+// Rich text: each message is one `StyledText` element. That's made only
+// from markdown, so src/main.rs writes each message as markdown (CommonMark
+// plus `<font color>` and `<u>`, all it takes) and parses it there, off the
+// UI thread. It wraps mixed styles as one paragraph, and `link-clicked`
+// reports links. What it can't do:
+// - Backgrounds. A span has no background colour, so a mention of you is
+//   bold and underlined in ACCENT instead of ON_ACCENT on ACCENT, and code
+//   gets Slint's own translucent grey capsule instead of CODE_BACKGROUND.
+// - Link colours: one per element (`link-color`), so links are all LINK,
+//   dim ones too.
+// - Code is drawn a little smaller than the text around it, by Slint.
+
+import { ListView } from "std-widgets.slint";
+
+// The palette, set from Rust out of `comrade_proto::colors`, so there's
+// only one copy of it.
+export global Colors {
+    in property <color> background;
+    in property <color> sidebar;
+    in property <color> selected;
+    in property <color> text;
+    in property <color> dim;
+    in property <color> link;
+    in property <color> unread;
+    in property <color> on-accent;
+}
+
+export struct ChatRow {
+    id: string,
+    title: string,
+    preview: string,
+    time: string,
+    unread: string,
+}
+
+export struct MessageRow {
+    has-header: bool,
+    name: string,
+    name-color: color,
+    time: string,
+    body: styled-text,
+}
+
+component ChatRowView inherits Rectangle {
+    in property <ChatRow> chat;
+    in property <bool> selected;
+    callback clicked;
+
+    background: root.selected ? Colors.selected : transparent;
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 3px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.chat.title;
+                color: Colors.text;
+                font-weight: 700;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            Text {
+                text: root.chat.time;
+                color: Colors.dim;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.chat.preview;
+                color: Colors.dim;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            if root.chat.unread != "": Rectangle {
+                background: Colors.unread;
+                border-radius: self.height / 2;
+                min-width: self.height;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Text {
+                        text: root.chat.unread;
+                        color: Colors.on-accent;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component MessageView inherits VerticalLayout {
+    in property <MessageRow> message;
+    callback link-clicked(url: string);
+
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-top: root.message.has-header ? 12px : 2px;
+    padding-bottom: 2px;
+    spacing: 2px;
+
+    if root.message.has-header: HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Text {
+            text: root.message.name;
+            color: root.message.name-color;
+            font-weight: 700;
+        }
+
+        Text {
+            text: root.message.time;
+            color: Colors.dim;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    StyledText {
+        text: root.message.body;
+        default-color: Colors.text;
+        link-color: Colors.link;
+        link-clicked(url) => {
+            root.link-clicked(url);
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    in property <[ChatRow]> chats;
+    in property <[MessageRow]> messages;
+    in property <string> selected-id;
+    in property <string> chat-title;
+    // Keep the newest message in view as more load; true until the user
+    // scrolls, and again when a chat opens.
+    in-out property <bool> follow: true;
+
+    callback chat-clicked(id: string);
+    callback link-clicked(url: string);
+
+    // 0 is the top (oldest message), 1 the bottom (newest), as
+    // `comrade_proto::autoscroll_position` gives it.
+    public function scroll-to(position: float) {
+        message-list.content-y = -position * max(0px, message-list.content-height - message-list.visible-height);
+    }
+
+    // A new model arrives with every batch of messages the core loads.
+    changed messages => {
+        if (root.follow && root.messages.length > 0) {
+            message-list.ensure-row-visible(root.messages.length - 1, ScrollBehavior.instant);
+        }
+    }
+
+    title: "comrade (Slint)";
+    background: Colors.background;
+    default-font-size: 14px;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 320px;
+            background: Colors.sidebar;
+
+            ListView {
+                for chat in root.chats: ChatRowView {
+                    chat: chat;
+                    selected: chat.id == root.selected-id;
+                    clicked => {
+                        root.chat-clicked(chat.id);
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            Rectangle {
+                height: 52px;
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    Text {
+                        text: root.chat-title;
+                        color: Colors.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Colors.selected;
+                }
+            }
+
+            message-list := ListView {
+                scrolled => {
+                    root.follow = false;
+                }
+                for message in root.messages: MessageView {
+                    message: message;
+                    link-clicked(url) => {
+                        root.link-clicked(url);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                padding: 12px;
+                Rectangle {
+                    height: 40px;
+                    background: Colors.selected;
+                    border-radius: 6px;
+
+                    // The placeholder; under the input, so clicks reach it.
+                    Text {
+                        x: input.x;
+                        height: parent.height;
+                        text: "Write a message";
+                        color: Colors.dim;
+                        vertical-alignment: center;
+                        visible: input.text == "";
+                    }
+
+                    input := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        color: Colors.text;
+                        vertical-alignment: center;
+                        // Nothing is sent: Enter only clears it.
+                        accepted => {
+                            self.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

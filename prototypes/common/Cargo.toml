@@ -1,0 +1,16 @@
+[package]
+name = "comrade-proto"
+description = "What the GUI prototypes share: the data, the core, and the view model"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the prototypes stay out of comrade's build.
+[workspace]
+
+[dependencies]
+comrade-core = { path = "../../core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }

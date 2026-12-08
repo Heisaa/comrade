@@ -1,0 +1,24 @@
+[package]
+name = "comrade-zgui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the prototypes stay out of comrade's build.
+[workspace]
+
+[dependencies]
+comrade-proto = { path = "../common" }
+# zgui's main branch; the 0.1.0 on crates.io is older.
+zgui = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-ui = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+
+# zgui builds against its own patched copy of fontique, which keeps font
+# lookups between paragraphs and caches the system's fonts in a file. A
+# patch only applies to the workspace it's written in, so it's repeated
+# here, as zgui's vendor/README.md says to.
+[patch.crates-io]
+fontique = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+
+[profile.release]
+strip = true
