@@ -1,6 +1,8 @@
-//! The chat view: chat list on the left, messages on the right, status
-//! bar at the bottom. State and keys live here; drawing is in `draw`.
+//! The chat view: chat list on the left, messages and the compose box on
+//! the right, status bar at the bottom. State and keys live here; drawing
+//! is in `draw`.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use comrade_core::api::{Api, ApiOptions, ChatMessages, Command, Event, Message, SyncStatus};
@@ -9,11 +11,14 @@ use comrade_core::push::{PushOptions, PushStatus, Tailscale};
 use comrade_core::store::{self, ChatSummary, Store};
 use comrade_core::{Error, Result};
 use crossterm::event::{
-    DisableFocusChange, EnableFocusChange, Event as Input, EventStream, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    Event as Input, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use futures_util::StreamExt;
+use ratatui::style::Style;
 use ratatui::widgets::ListState;
+use ratatui_textarea::{TextArea, WrapMode};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::App;
@@ -23,6 +28,7 @@ use crate::draw::{self, Rendered};
 pub enum Focus {
     Chats,
     Messages,
+    Compose,
 }
 
 pub struct Ui {
@@ -30,6 +36,9 @@ pub struct Ui {
     pub list: ListState,
     pub focus: Focus,
     pub open: Option<OpenChat>,
+    pub compose: TextArea<'static>,
+    /// Messages on their way to Graph.
+    pub pending: Vec<Pending>,
     pub push: Option<PushStatus>,
     pub sync: Option<SyncStatus>,
     pub error: Option<String>,
@@ -37,6 +46,9 @@ pub struct Ui {
     pub window_focused: bool,
     /// Rows the message pane showed last time, for paging.
     pub page_height: usize,
+    /// Unsent text in chats other than the open one.
+    drafts: HashMap<String, Vec<String>>,
+    last_local_id: u64,
     quit: bool,
 }
 
@@ -54,6 +66,12 @@ pub struct OpenChat {
     pub wants_older: bool,
     older_requested: bool,
     mark_read_sent: bool,
+}
+
+pub struct Pending {
+    pub local_id: u64,
+    pub chat_id: String,
+    pub text: String,
 }
 
 impl OpenChat {
@@ -92,9 +110,22 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     );
 
     let mut terminal = ratatui::try_init()?;
-    let _ = crossterm::execute!(std::io::stdout(), EnableFocusChange);
+    let mut stdout = std::io::stdout();
+    // Pasted text arrives as one event, so its newlines don't send it.
+    let _ = crossterm::execute!(stdout, EnableFocusChange, EnableBracketedPaste);
+    // Lets terminals that support it (kitty, foot, WezTerm, Ghostty…) report
+    // Shift+Enter, which then adds a line like Alt+Enter.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && crossterm::execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok();
     let result = event_loop(&mut terminal, &api, &mut events).await;
-    let _ = crossterm::execute!(std::io::stdout(), DisableFocusChange);
+    if enhanced {
+        let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(stdout, DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
 
     print!("Stopping live updates…");
@@ -148,6 +179,21 @@ async fn event_loop(
     }
 }
 
+/// An empty compose box, or one holding `lines`.
+fn compose_box(lines: Vec<String>) -> TextArea<'static> {
+    let mut textarea = if lines.is_empty() {
+        TextArea::default()
+    } else {
+        TextArea::new(lines)
+    };
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
+    textarea.set_cursor_line_style(Style::default());
+    textarea.set_placeholder_text("Write a message");
+    textarea.move_cursor(ratatui_textarea::CursorMove::Bottom);
+    textarea.move_cursor(ratatui_textarea::CursorMove::End);
+    textarea
+}
+
 impl Ui {
     pub fn new() -> Self {
         Self {
@@ -155,11 +201,15 @@ impl Ui {
             list: ListState::default(),
             focus: Focus::Chats,
             open: None,
+            compose: compose_box(Vec::new()),
+            pending: Vec::new(),
             push: None,
             sync: None,
             error: None,
             window_focused: true,
             page_height: 20,
+            drafts: HashMap::new(),
+            last_local_id: 0,
             quit: false,
         }
     }
@@ -204,6 +254,22 @@ impl Ui {
                     open.version += 1;
                 }
             }
+            Event::Sent {
+                local_id,
+                chat_id,
+                error,
+            } => {
+                let Some(at) = self.pending.iter().position(|p| p.local_id == local_id) else {
+                    return;
+                };
+                let pending = self.pending.remove(at);
+                if let Some(error) = error {
+                    self.restore_unsent(&chat_id, &pending.text);
+                    self.error = Some(format!(
+                        "Couldn't send: {error}. The message is back in its compose box."
+                    ));
+                }
+            }
             Event::Push(status) => self.push = Some(status),
             Event::Sync(status) => self.sync = Some(status),
             Event::Error(message) => self.error = Some(message),
@@ -219,6 +285,10 @@ impl Ui {
         match event {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
                 self.on_key(key, api, terminal)?
+            }
+            Input::Paste(text) if self.focus == Focus::Compose => {
+                self.compose
+                    .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             }
             Input::FocusGained => {
                 self.window_focused = true;
@@ -241,22 +311,42 @@ impl Ui {
         self.error = None;
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit = true,
-            KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('l') if ctrl => terminal.clear()?,
+            KeyCode::Char('r') if ctrl => api.send(Command::Refresh),
+            _ if self.focus == Focus::Compose => self.compose_key(key, api),
+            KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('r') => api.send(Command::Refresh),
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Chats if self.open.is_some() => Focus::Messages,
-                    _ => Focus::Chats,
-                };
+                if self.open.is_some() {
+                    self.focus = Focus::Compose;
+                }
                 self.mark_read_if_looking(api);
             }
             _ => match self.focus {
                 Focus::Chats => self.chat_list_key(key, ctrl, api),
-                Focus::Messages => self.messages_key(key, ctrl, api),
+                _ => self.messages_key(key, ctrl, api),
             },
         }
         Ok(())
+    }
+
+    fn compose_key(&mut self, key: KeyEvent, api: &Api) {
+        let newline = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc | KeyCode::BackTab => self.focus = Focus::Chats,
+            KeyCode::Tab => self.focus = Focus::Messages,
+            KeyCode::Enter if newline => self.compose.insert_newline(),
+            KeyCode::Enter => self.send(api),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                self.messages_key(key, false, api);
+                self.focus = Focus::Compose;
+            }
+            _ => {
+                self.compose.input(key);
+            }
+        }
     }
 
     fn chat_list_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
@@ -288,9 +378,16 @@ impl Ui {
     fn messages_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
         let page = self.page_height.saturating_sub(2).max(1);
         let half = (self.page_height / 2).max(1);
-        if matches!(key.code, KeyCode::Esc | KeyCode::Left | KeyCode::Char('h')) {
-            self.focus = Focus::Chats;
-            return;
+        match key.code {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = Focus::Chats;
+                return;
+            }
+            KeyCode::Enter | KeyCode::Char('i') if self.open.is_some() => {
+                self.focus = Focus::Compose;
+                return;
+            }
+            _ => {}
         }
         let Some(open) = &mut self.open else { return };
         let up = matches!(
@@ -320,17 +417,63 @@ impl Ui {
     fn open_selected(&mut self, api: &Api) {
         let Some(id) = self.selected_id() else { return };
         if self.open.as_ref().is_none_or(|o| o.id != id) {
+            // Keep what you were writing in the chat you leave.
+            if let Some(old) = &self.open
+                && !self.compose.is_empty()
+            {
+                self.drafts
+                    .insert(old.id.clone(), self.compose.lines().to_vec());
+            }
+            self.compose = compose_box(self.drafts.remove(&id).unwrap_or_default());
             self.open = Some(OpenChat::new(id.clone()));
             api.send(Command::OpenChat { chat_id: id });
         }
-        self.focus = Focus::Messages;
+        self.focus = Focus::Compose;
         self.mark_read_if_looking(api);
+    }
+
+    fn send(&mut self, api: &Api) {
+        let Some(open) = &mut self.open else { return };
+        let text = self.compose.lines().join("\n");
+        let text = text.trim_end().trim_start_matches('\n');
+        if text.trim().is_empty() {
+            return;
+        }
+        self.last_local_id += 1;
+        self.pending.push(Pending {
+            local_id: self.last_local_id,
+            chat_id: open.id.clone(),
+            text: text.to_owned(),
+        });
+        api.send(Command::Send {
+            chat_id: open.id.clone(),
+            text: text.to_owned(),
+            local_id: self.last_local_id,
+        });
+        self.compose = compose_box(Vec::new());
+        open.scroll = 0;
+    }
+
+    /// Put a message that failed to send back where it was written, above
+    /// anything written since.
+    fn restore_unsent(&mut self, chat_id: &str, text: &str) {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
+            if !self.compose.is_empty() {
+                lines.extend(self.compose.lines().iter().cloned());
+            }
+            self.compose = compose_box(lines);
+        } else {
+            let draft = self.drafts.entry(chat_id.to_owned()).or_default();
+            lines.append(draft);
+            *draft = lines;
+        }
     }
 
     /// Mark the open chat read in Teams once you're looking at its newest
     /// messages.
     fn mark_read_if_looking(&mut self, api: &Api) {
-        if self.focus != Focus::Messages || !self.window_focused {
+        if self.focus == Focus::Chats || !self.window_focused {
             return;
         }
         let Some(open) = &mut self.open else { return };
@@ -372,5 +515,131 @@ impl Ui {
             .iter()
             .find(|c| c.id == open.id)
             .map(|c| c.title.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use comrade_core::auth::{Auth, Endpoints, SecretStore};
+    use comrade_core::graph::models::ChatType;
+    use comrade_core::graph::{Graph, Urls};
+
+    use super::*;
+
+    /// A core whose Graph is unreachable: enough to accept commands.
+    fn offline_api(dir: &tempfile::TempDir) -> Api {
+        let http = comrade_core::http_client().unwrap();
+        let auth = Arc::new(Auth::new(
+            http.clone(),
+            Endpoints::under("http://127.0.0.1:9"),
+            "client",
+            SecretStore::file_only(&dir.path().join("token")),
+        ));
+        let graph = Graph::with_urls(http, auth, Urls::new("http://127.0.0.1:9/v1.0"));
+        let (api, _events) = Api::start(
+            graph,
+            Store::open_in_memory().unwrap(),
+            ApiOptions {
+                user_id: "me".into(),
+                push: None,
+            },
+        );
+        api
+    }
+
+    fn chat(id: &str) -> ChatSummary {
+        ChatSummary {
+            id: id.into(),
+            chat_type: ChatType::OneOnOne,
+            title: id.into(),
+            last_message_at: None,
+            unread: 0,
+            unread_more: false,
+            preview: None,
+        }
+    }
+
+    fn open(ui: &mut Ui, api: &Api, index: usize) {
+        ui.list.select(Some(index));
+        ui.open_selected(api);
+    }
+
+    #[tokio::test]
+    async fn drafts_stay_with_their_chat_and_failed_sends_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = offline_api(&dir);
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a"), chat("b")];
+
+        open(&mut ui, &api, 0);
+        assert_eq!(
+            ui.focus,
+            Focus::Compose,
+            "opening a chat goes to the compose box"
+        );
+        ui.compose.insert_str("half a thought");
+
+        open(&mut ui, &api, 1);
+        assert!(ui.compose.is_empty(), "b has no draft");
+        ui.compose.insert_str("\nfirst line\nsecond line\n\n");
+        ui.send(&api);
+        assert!(ui.compose.is_empty());
+        assert_eq!(ui.pending.len(), 1);
+        assert_eq!(
+            ui.pending[0].text, "first line\nsecond line",
+            "blank ends trimmed"
+        );
+
+        // Written while it was on its way, then the send fails: the failed
+        // text goes back above it.
+        ui.compose.insert_str("more");
+        ui.on_event(
+            Event::Sent {
+                local_id: ui.pending[0].local_id,
+                chat_id: "b".into(),
+                error: Some("Gateway Timeout".into()),
+            },
+            &api,
+        );
+        assert!(ui.pending.is_empty());
+        assert_eq!(ui.compose.lines(), ["first line", "second line", "more"]);
+        assert!(ui.error.as_deref().unwrap().contains("Gateway Timeout"));
+
+        open(&mut ui, &api, 0);
+        assert_eq!(ui.compose.lines(), ["half a thought"]);
+
+        // A failure in a chat you've left goes into its draft.
+        ui.restore_unsent("b", "again");
+        open(&mut ui, &api, 1);
+        assert_eq!(
+            ui.compose.lines(),
+            ["again", "first line", "second line", "more"]
+        );
+
+        // Whitespace only: nothing to send.
+        ui.compose = compose_box(vec!["  ".into(), String::new()]);
+        ui.send(&api);
+        assert!(ui.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_q_in_the_compose_box_doesnt_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = offline_api(&dir);
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        for c in "quit".chars() {
+            ui.compose_key(KeyEvent::from(KeyCode::Char(c)), &api);
+        }
+        assert!(!ui.quit);
+        assert_eq!(ui.compose.lines(), ["quit"]);
+        ui.compose_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &api);
+        ui.compose_key(KeyEvent::from(KeyCode::Char('!')), &api);
+        assert_eq!(ui.compose.lines(), ["quit", "!"]);
+        ui.compose_key(KeyEvent::from(KeyCode::Esc), &api);
+        assert_eq!(ui.focus, Focus::Chats);
     }
 }

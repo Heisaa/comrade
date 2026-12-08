@@ -3,8 +3,8 @@
 A small Microsoft Teams chat client in Rust, built on the official Microsoft
 Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
-Status: sign-in, Graph client and cache (M1), the read-only chat view (M2) and
-live updates (most of M3). Replying comes next.
+Status: sign-in, Graph client and cache (M1), the chat view (M2), live updates
+and replying (most of M3). Desktop notifications come next.
 
 ## Try it
 
@@ -40,16 +40,25 @@ live updates (most of M3). Replying comes next.
    run loads the newest 50 messages of your 50 most recent chats, which takes
    a little while.
 
-   | Key | Chat list | Messages |
-   | --- | --- | --- |
-   | ↑ ↓ / j k | Move | Scroll a line |
-   | PgUp PgDn, Ctrl+U Ctrl+D | Move a page | Scroll a page or half page; older messages load at the top |
-   | g G / Home End | First, last chat | Oldest loaded, newest |
-   | Enter / → | Open the chat | |
-   | Esc / ← | | Back to the chat list |
-   | Tab | Switch pane | Switch pane |
-   | r | Fetch what changed (catch-up sync) | Same |
-   | q / Ctrl+C | Quit | Quit |
+   Opening a chat puts you in its compose box: Enter sends, Alt+Enter (or
+   Shift+Enter in terminals that report it, such as kitty, foot, WezTerm and
+   Ghostty) starts a new line, and PgUp/PgDn scroll the messages. Unsent text
+   stays with its chat when you switch, and a message that fails to send goes
+   back into the box.
+
+   | Key | Chat list | Messages | Compose box |
+   | --- | --- | --- | --- |
+   | ↑ ↓ / j k | Move | Scroll a line | Move the cursor |
+   | PgUp PgDn | Move a page | Scroll a page; older messages load at the top | Scroll the messages |
+   | Ctrl+U Ctrl+D | Move a page | Scroll half a page | |
+   | g G / Home End | First, last chat | Oldest loaded, newest | |
+   | Enter | Open the chat | Write | Send |
+   | Alt+Enter | | | New line |
+   | i | | Write | |
+   | Tab | Write | Write | Scroll with j/k |
+   | Esc | | Back to the chat list | Back to the chat list |
+   | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
+   | q, Ctrl+C | Quit | Quit | Ctrl+C only |
 
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
    messages. Opening a chat marks it read in Teams too, as the official clients

@@ -352,7 +352,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] `comrade watch` prints new messages as they arrive, until the chat view takes over
 - [x] Try it for real: the tenant accepts the subscription, Graph validates the Funnel address, and a message from a colleague arrived in `comrade watch` (Dec 8, 2026). Messages in your "chat with yourself" send no notification
 - [ ] Try it after the laptop wakes from sleep
-- [ ] Compose box with `tui-textarea`; send as HTML with escaped text and `<br>` for newlines
+- [x] Compose box with `ratatui-textarea` (the maintained successor of `tui-textarea`); send as HTML with escaped text and `<br>` for newlines. Sends go out one at a time in order, and are retried only on 429: after a 503 or 504 the message may already be posted. Drafts stay with their chat; a failed send goes back into the box
 - [x] Mark chat read when opened, and when new messages arrive while you're looking at the chat
 - [ ] Desktop notifications for new messages in other chats
 - [x] Status bar: live, connecting, push down, sleeping, sync progress, sync failed (offline shows as a failed sync)

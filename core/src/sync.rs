@@ -148,6 +148,16 @@ pub async fn fetch_older(graph: &Graph, store: &Store, chat_id: &str) -> Result<
     Ok(at_start)
 }
 
+/// Send a plain-text message, and store it so it shows at once (the
+/// notification for it arrives a few seconds later).
+pub async fn send_message(graph: &Graph, store: &Store, chat_id: &str, text: &str) -> Result<()> {
+    let sent = graph
+        .send_message(chat_id, &crate::html::text_to_html(text))
+        .await?;
+    let row = MessageRow::from_graph(chat_id, &sent)?;
+    store.call(move |c| store::upsert_messages(c, &[row])).await
+}
+
 /// Mark a chat read for you, in Teams and in the cache.
 pub async fn mark_read(
     graph: &Graph,

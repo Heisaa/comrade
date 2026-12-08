@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use time::{Date, OffsetDateTime};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
         // Too narrow for two panes: show the one in focus.
         match ui.focus {
             Focus::Chats => draw_chats(frame, main, ui),
-            Focus::Messages => draw_messages(frame, main, ui),
+            Focus::Messages | Focus::Compose => draw_messages(frame, main, ui),
         }
     } else {
         let list_width = (main.width * 3 / 10).clamp(28, 44);
@@ -171,13 +171,33 @@ fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
 // ---------------------------------------------------------------- messages
 
 fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
-    let focused = ui.focus == Focus::Messages;
+    let focused = ui.focus != Focus::Chats;
     let title = ui.open_title().unwrap_or("comrade").to_owned();
     let block = pane(&title, focused);
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
+    if ui.open.is_some() {
+        let [messages, compose] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(compose_height(ui, inner.width)),
+        ])
+        .areas(inner);
+        draw_compose(frame, compose, ui);
+        inner = messages;
+    }
     let height = usize::from(inner.height);
     ui.page_height = height;
+    let pending: Vec<Line> = ui
+        .open
+        .as_ref()
+        .map(|open| {
+            ui.pending
+                .iter()
+                .filter(|p| p.chat_id == open.id)
+                .map(|p| pending_line(&p.text, usize::from(inner.width)))
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(open) = &mut ui.open else {
         let hint =
             Paragraph::new("Pick a chat and press Enter.".dim()).alignment(Alignment::Center);
@@ -226,7 +246,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     } else {
         Line::default()
     };
-    let total = rendered.lines.len() + 1;
+    let total = rendered.lines.len() + 1 + pending.len();
     open.scroll = open.scroll.min(total.saturating_sub(height));
     let start = total.saturating_sub(height + open.scroll);
     if start == 0 && !open.messages.is_empty() {
@@ -234,6 +254,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     }
     let visible: Vec<Line> = std::iter::once(top)
         .chain(rendered.lines.iter().cloned())
+        .chain(pending)
         .skip(start)
         .take(height)
         .collect();
@@ -245,6 +266,56 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ..inner
     };
     frame.render_widget(Paragraph::new(visible), area);
+}
+
+/// The compose box: a rule, then up to six lines of text.
+fn compose_height(ui: &Ui, width: u16) -> u16 {
+    let width = usize::from(width).max(1);
+    let rows: usize = ui
+        .compose
+        .lines()
+        .iter()
+        .map(|line| line.width().div_ceil(width).max(1))
+        .sum();
+    u16::try_from(rows.clamp(1, 6)).unwrap_or(6) + 1
+}
+
+fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    let focused = ui.focus == Focus::Compose;
+    let (rule, title) = if focused {
+        (
+            Style::new().fg(ACCENT),
+            " ⏎ send · Alt+⏎ new line · Esc chats ".dim(),
+        )
+    } else {
+        (Style::new().dim(), " i or Tab to write ".dim())
+    };
+    ui.compose.set_block(
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(rule)
+            .title(title),
+    );
+    ui.compose.set_cursor_style(if focused {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new()
+    });
+    frame.render_widget(&ui.compose, area);
+}
+
+/// A message still on its way to Graph.
+fn pending_line(text: &str, width: usize) -> Line<'static> {
+    let label = "sending… ";
+    let first = text.lines().next().unwrap_or("");
+    Line::from(vec![
+        Span::raw(" ".repeat(INDENT)),
+        Span::styled(label, Style::new().dim().italic()),
+        Span::styled(
+            fit(first, width.saturating_sub(INDENT + label.width())),
+            Style::new().dim(),
+        ),
+    ])
 }
 
 /// All messages as lines `width` columns wide: day separators, one header
@@ -465,7 +536,8 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
 
     let hints = match ui.focus {
         Focus::Chats => "↑↓ move  ⏎ open  r refresh  q quit ",
-        Focus::Messages => "↑↓ PgUp PgDn scroll  Esc chats  r refresh  q quit ",
+        Focus::Messages => "↑↓ PgUp PgDn scroll  i write  Esc chats  q quit ",
+        Focus::Compose => "PgUp PgDn scroll  Tab messages  Ctrl+C quit ",
     };
     let hints_width = u16::try_from(hints.width()).unwrap_or(u16::MAX);
     let left_width: usize = left.iter().map(|s| s.content.width()).sum();
@@ -805,7 +877,13 @@ mod tests {
         open.at_start = true;
         open.version = 1;
         ui.open = Some(open);
-        ui.focus = Focus::Messages;
+        ui.focus = Focus::Compose;
+        ui.compose.insert_str("On my way, see you\nin five");
+        ui.pending.push(crate::view::Pending {
+            local_id: 1,
+            chat_id: "a".into(),
+            text: "Running late".into(),
+        });
 
         let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
         terminal.draw(|f| draw(f, &mut ui)).unwrap();
@@ -820,6 +898,9 @@ mod tests {
         println!("{}", rows.join("\n"));
         let screen = rows.join("\n");
         for expected in [
+            "sending… Running late",
+            "in five",
+            "⏎ send",
             "Robin Kline",
             "◆ Release planning",
             "▷ Weekly sync",

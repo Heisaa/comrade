@@ -40,6 +40,13 @@ pub enum Command {
     LoadOlder { chat_id: String },
     /// Mark a chat read, in Teams too.
     MarkRead { chat_id: String },
+    /// Send a plain-text message. `local_id` comes back in
+    /// [`Event::Sent`]. Messages are sent one at a time, in order.
+    Send {
+        chat_id: String,
+        text: String,
+        local_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +57,12 @@ pub enum Event {
     Messages(ChatMessages),
     Push(PushStatus),
     Sync(SyncStatus),
+    /// A message from [`Command::Send`] was sent, or `error` says why not.
+    Sent {
+        local_id: u64,
+        chat_id: String,
+        error: Option<String>,
+    },
     /// Something failed that you should know about.
     Error(String),
 }
@@ -117,6 +130,8 @@ impl Api {
             open: None,
             fetches: Fetches::default(),
             sync: SyncState::default(),
+            outbox: VecDeque::new(),
+            sending: false,
         };
         let task = tokio::spawn(core.run(command_rx, done_rx, options.push));
         (Self { commands, task }, event_rx)
@@ -149,6 +164,9 @@ struct Core {
     open: Option<Open>,
     fetches: Fetches,
     sync: SyncState,
+    /// Messages waiting to be sent: (local ID, chat ID, text).
+    outbox: VecDeque<(u64, String, String)>,
+    sending: bool,
 }
 
 /// The chat on screen.
@@ -191,6 +209,11 @@ enum Done {
         result: Result<bool>,
     },
     MarkedRead {
+        chat_id: String,
+        result: Result<()>,
+    },
+    Sent {
+        local_id: u64,
         chat_id: String,
         result: Result<()>,
     },
@@ -241,6 +264,14 @@ impl Core {
                 self.fetch(chat_id, true);
             }
             Command::LoadOlder { chat_id } => self.load_older(&chat_id).await,
+            Command::Send {
+                chat_id,
+                text,
+                local_id,
+            } => {
+                self.outbox.push_back((local_id, chat_id, text));
+                self.send_next();
+            }
             Command::MarkRead { chat_id } => {
                 let tenant = self
                     .store
@@ -343,6 +374,33 @@ impl Core {
                 }
                 self.emit_messages().await;
             }
+            Done::Sent {
+                local_id,
+                chat_id,
+                result,
+            } => {
+                self.sending = false;
+                let error = match result {
+                    Ok(()) => None,
+                    Err(e) => {
+                        tracing::warn!(chat = chat_id, "sending failed: {e}");
+                        Some(e.to_string())
+                    }
+                };
+                let sent = error.is_none();
+                self.emit(Event::Sent {
+                    local_id,
+                    chat_id: chat_id.clone(),
+                    error,
+                });
+                if sent {
+                    self.emit_chats().await;
+                    if self.is_open(&chat_id) {
+                        self.emit_messages().await;
+                    }
+                }
+                self.send_next();
+            }
             Done::MarkedRead { chat_id, result } => match result {
                 Ok(()) => self.emit_chats().await,
                 Err(e) => {
@@ -418,6 +476,25 @@ impl Core {
                 let _ = done.send(Done::Fetched { chat_id, result });
             });
         }
+    }
+
+    fn send_next(&mut self) {
+        if self.sending {
+            return;
+        }
+        let Some((local_id, chat_id, text)) = self.outbox.pop_front() else {
+            return;
+        };
+        self.sending = true;
+        let (graph, store, _, done) = self.task_parts();
+        tokio::spawn(async move {
+            let result = sync::send_message(&graph, &store, &chat_id, &text).await;
+            let _ = done.send(Done::Sent {
+                local_id,
+                chat_id,
+                result,
+            });
+        });
     }
 
     // ------------------------------------------------------------ open chat
@@ -723,6 +800,106 @@ mod tests {
             "2432b57b-0abd-43db-aa7b-16eadd115d34"
         );
 
+        api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sends_in_order_and_reports_failures() {
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            if path.starts_with("/v1.0/me/chats?") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else if req.method == "POST" && path == format!("/v1.0/chats/{GROUP}/messages") {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let html = body["body"]["content"].as_str().unwrap().to_owned();
+                if html.contains("fail") {
+                    return Reply::status(504);
+                }
+                let id = if html.starts_with("first") {
+                    "1765000000001"
+                } else {
+                    "1765000000002"
+                };
+                let message = serde_json::json!({
+                    "id": id, "messageType": "message",
+                    "createdDateTime": "2025-12-06T05:46:40Z",
+                    "lastModifiedDateTime": "2025-12-06T05:46:40Z",
+                    "from": {"user": {"id": ME, "displayName": "Megan Bowen"}},
+                    "body": {"contentType": "html", "content": html},
+                });
+                Reply::json(201, &message.to_string())
+            } else {
+                Reply::json(200, r#"{"value":[]}"#)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .call(|c| {
+                store::upsert_chat(
+                    c,
+                    &store::ChatRow {
+                        id: GROUP.into(),
+                        chat_type: crate::graph::models::ChatType::Group,
+                        topic: Some("Release planning".into()),
+                        last_message_at: None,
+                        last_read_at: None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+            },
+        );
+        api.send(Command::OpenChat {
+            chat_id: GROUP.into(),
+        });
+        for (local_id, text) in [(1, "first <b>&"), (2, "second\nline"), (3, "fail")] {
+            api.send(Command::Send {
+                chat_id: GROUP.into(),
+                text: text.into(),
+                local_id,
+            });
+        }
+        let mut sent = Vec::new();
+        let mut shown = Vec::new();
+        next(&mut events, "third result", |e| {
+            match e {
+                Event::Sent {
+                    local_id, error, ..
+                } => sent.push((*local_id, error.is_some())),
+                Event::Messages(m) => {
+                    shown = m.messages.iter().map(|m| m.row.body_text.clone()).collect();
+                }
+                _ => {}
+            }
+            sent.len() == 3
+        })
+        .await;
+        assert_eq!(sent, [(1, false), (2, false), (3, true)]);
+        assert_eq!(shown, ["first <b>&", "second\nline"]);
+
+        let posts: Vec<String> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                body["body"]["content"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(posts, ["first &lt;b&gt;&amp;", "second<br>line", "fail"]);
         api.shutdown().await;
     }
 }

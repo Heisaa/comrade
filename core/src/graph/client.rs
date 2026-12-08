@@ -93,8 +93,35 @@ impl Graph {
         self.get_all(&url, max_pages).await
     }
 
+    /// Post a message to a chat. `html` must already be safe HTML.
+    pub async fn send_message(&self, chat_id: &str, html: &str) -> Result<ChatMessage> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: Content<'a>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Content<'a> {
+            content_type: &'a str,
+            content: &'a str,
+        }
+        let url = self.urls.send_message(chat_id);
+        let body = Body {
+            body: Content {
+                content_type: "html",
+                content: html,
+            },
+        };
+        let response = self
+            .send(Method::POST, &url, Some(&body), Retry::OnlyIfRefused)
+            .await?;
+        decode(response, &url).await
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let response = self.send(Method::GET, url, None::<&()>).await?;
+        let response = self
+            .send(Method::GET, url, None::<&()>, Retry::Throttled)
+            .await?;
         decode(response, url).await
     }
 
@@ -119,23 +146,29 @@ impl Graph {
     }
 
     pub async fn post<B: Serialize, T: DeserializeOwned>(&self, url: &str, body: &B) -> Result<T> {
-        let response = self.send(Method::POST, url, Some(body)).await?;
+        let response = self
+            .send(Method::POST, url, Some(body), Retry::Throttled)
+            .await?;
         decode(response, url).await
     }
 
     /// POST that answers `204 No Content`, like `markChatReadForUser`.
     pub async fn post_no_content<B: Serialize>(&self, url: &str, body: &B) -> Result<()> {
-        self.send(Method::POST, url, Some(body)).await?;
+        self.send(Method::POST, url, Some(body), Retry::Throttled)
+            .await?;
         Ok(())
     }
 
     pub async fn patch<B: Serialize, T: DeserializeOwned>(&self, url: &str, body: &B) -> Result<T> {
-        let response = self.send(Method::PATCH, url, Some(body)).await?;
+        let response = self
+            .send(Method::PATCH, url, Some(body), Retry::Throttled)
+            .await?;
         decode(response, url).await
     }
 
     pub async fn delete(&self, url: &str) -> Result<()> {
-        self.send(Method::DELETE, url, None::<&()>).await?;
+        self.send(Method::DELETE, url, None::<&()>, Retry::Throttled)
+            .await?;
         Ok(())
     }
 
@@ -144,6 +177,7 @@ impl Graph {
         method: Method,
         url: &str,
         body: Option<&B>,
+        retry: Retry,
     ) -> Result<reqwest::Response> {
         let mut renewed = false;
         let mut attempt = 0;
@@ -165,12 +199,15 @@ impl Graph {
                 self.auth.invalidate(&token).await;
                 continue;
             }
-            let retryable = matches!(
-                status,
-                StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::GATEWAY_TIMEOUT
-            );
+            let retryable = match retry {
+                Retry::Throttled => matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ),
+                Retry::OnlyIfRefused => status == StatusCode::TOO_MANY_REQUESTS,
+            };
             if retryable && attempt < MAX_ATTEMPTS {
                 let wait = backoff(attempt, retry_after(&response), random::unit_f64());
                 tracing::warn!(%method, url, %status, ?wait, attempt, "Graph asked us to slow down");
@@ -180,6 +217,17 @@ impl Graph {
             return Err(error_from(response).await);
         }
     }
+}
+
+/// When to try a request again.
+#[derive(Debug, Clone, Copy)]
+enum Retry {
+    /// On 429, 503 and 504: for requests that are safe to repeat.
+    Throttled,
+    /// Only on 429, when Graph refused the request without running it. For
+    /// sending messages: after a 503 or 504 the message may have been
+    /// posted, and a retry would post it twice.
+    OnlyIfRefused,
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Response, url: &str) -> Result<T> {
@@ -308,6 +356,39 @@ mod tests {
             .filter(|r| r.path == "/oauth/token")
             .count();
         assert_eq!(token_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn sending_never_repeats_a_post_that_may_have_run() {
+        let calls = AtomicUsize::new(0);
+        let server = TestServer::start(move |req| match req.path.as_str() {
+            "/oauth/token" => Reply::json(200, TOKEN_OK),
+            "/v1.0/chats/19:a@thread.v2/messages" => {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                assert_eq!(body["body"]["contentType"], "html");
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    // Refused outright: safe to try again.
+                    0 => Reply::status(429).header("Retry-After", "0"),
+                    // May have been posted: report it, don't repeat.
+                    _ => Reply::status(504),
+                }
+            }
+            p => panic!("{p}"),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = graph_for(&server, &dir).await;
+        let err = graph
+            .send_message("19:a@thread.v2", "<p>hi</p>")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Graph { status: 504, .. }), "{err:?}");
+        let posts = server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/messages"))
+            .count();
+        assert_eq!(posts, 2);
     }
 
     #[tokio::test]

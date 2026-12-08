@@ -23,6 +23,7 @@ html2text = "0.17"
 keyring-core = "1.1"
 percent-encoding = "2.3"
 ratatui = "0.30"
+ratatui-textarea = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "http2", "charset"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
