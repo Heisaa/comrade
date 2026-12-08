@@ -115,7 +115,7 @@ fn print_message(chat: &str, m: &MessageRow, my_id: &str) {
     };
     let what = if m.deleted_at.is_some() {
         " (deleted a message)"
-    } else if m.modified_at > m.created_at + 1_000 {
+    } else if m.edited_at.is_some() {
         " (edited)"
     } else {
         ""

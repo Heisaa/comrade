@@ -1,17 +1,20 @@
 //! Teams chat logic for comrade: sign-in, the Microsoft Graph client and the
 //! local SQLite cache.
 //!
-//! Frontends talk only to this crate. M2 adds the `Api` handle, with
-//! `Command` and `Event` enums over two mpsc channels; M3 adds `push`.
+//! Frontends talk only to this crate, through [`api::Api`]: they send
+//! `Command`s and receive `Event`s.
 
+pub mod api;
 pub mod auth;
 pub mod config;
 pub mod graph;
+pub mod html;
 pub mod lock;
 pub mod paths;
 pub mod push;
 pub mod store;
 pub mod sync;
+pub mod system_event;
 pub mod timestamp;
 
 mod error;

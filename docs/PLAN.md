@@ -105,7 +105,7 @@ One Cargo workspace with three crates. `core` holds all Teams logic, including t
 
 The keyring, the SQLite file and desktop notifications sit outside the program.
 
-- **Threads:** the core runs on its own tokio thread, which keeps GPUI's executor and tokio apart. `rusqlite` calls block, so the store gets its own thread and the async code talks to it over a channel.
+- **Threads:** the core runs as tasks on a tokio runtime. The TUI drives its own loop on that same runtime; GPUI (M5) will start the runtime on its own thread, which keeps GPUI's executor and tokio apart. `rusqlite` calls block, so the store gets its own thread and the async code talks to it over a channel.
 - **Channels:** frontends send `Command`s and receive `Event`s over two tokio `mpsc` channels. Only one frontend runs at a time, so there's no need for `broadcast`, which silently drops events for a receiver that falls behind.
 - **Later daemon:** derive `Serialize` and `Deserialize` on `Command` and `Event` so the core can move into a separate process without redesign.
 - **Notification source:** the push module hands each raw notification body to one handler. Funnel delivers it to the local listener; the [Cloudflare Worker fallback](#fallback-cloudflare-worker-relay) would deliver it over a WebSocket instead. Nothing else changes between the two.
@@ -117,15 +117,18 @@ comrade/
 ├── Cargo.toml          # workspace: core, tui, gui
 ├── core/               # package comrade-core
 │   ├── src/
-│   │   ├── lib.rs      # Api handle, Command, Event (M2)
+│   │   ├── api.rs      # Api handle, Command, Event; the core task (M2)
 │   │   ├── auth/       # browser.rs (PKCE), device.rs, secrets.rs (keyring / file), refresh
 │   │   ├── graph/      # client.rs, models.rs (serde types), urls.rs, ids.rs
 │   │   ├── push/       # webhook listener, subscription, funnel.rs, sleep handling (M3)
 │   │   ├── sync.rs     # catch-up sync, per-chat fetches (M2)
-│   │   ├── store.rs    # SQLite thread, migrations
+│   │   ├── store.rs    # SQLite thread, migrations, chat list summaries
+│   │   ├── html.rs     # message HTML to plain text and styled runs
+│   │   ├── system_event.rs  # "Robin added Megan", "Call ended · 12 min"
 │   │   ├── config.rs, paths.rs, lock.rs, timestamp.rs
 │   └── tests/fixtures/ # saved Graph JSON
-├── tui/src/main.rs     # package comrade-tui, binary comrade
+├── tui/src/           # package comrade-tui, binary comrade: main.rs (commands),
+│                       # view.rs (state, keys), draw.rs (drawing), watch.rs
 └── gui/src/main.rs     # package comrade-gui, added in M5
 ```
 
@@ -267,6 +270,7 @@ CREATE TABLE messages (
   created_at INTEGER NOT NULL,      -- epoch ms
   modified_at INTEGER NOT NULL,     -- epoch ms
   deleted_at INTEGER,               -- epoch ms
+  edited_at INTEGER,                -- epoch ms of the last text edit (v2; modified_at also moves for reactions)
   reply_to_id TEXT,
   body_html TEXT,                   -- always HTML; plain-text bodies are escaped
   body_text TEXT,                   -- for search, with [file: name] placeholders
@@ -329,11 +333,13 @@ The mockups in `docs/PLAN/` predate the switch to push and the new name. The sig
 
 **M2 Read-only TUI**
 
-- [ ] `Api` handle on a dedicated tokio thread; `Command` / `Event` enums over two `mpsc` channels
-- [ ] Catch-up sync at startup and on a refresh key
-- [ ] Chat list sorted by last message, with unread markers and counts computed locally; mark group chats with something other than `#`, which reads as a channel
-- [ ] Message view: rich HTML rendering, sender names, timestamps, system events, attachment placeholders
-- [ ] Scroll up to load older pages
+- [x] `Api` handle; `Command` / `Event` enums over two `mpsc` channels; fetches run four chats at a time, never two for the same chat
+- [x] Catch-up sync at startup, on a refresh key and when push asks for one
+- [x] Chat list sorted by last message, with unread markers and counts computed locally; group chats marked `◆`, meeting chats `▷`
+- [x] Message view: rich HTML rendering (bold, italics, links, code, mentions, emoji, lists), sender names grouped per run of messages, day separators, timestamps, system events in words, attachment placeholders, edited and deleted markers
+- [x] Scroll up to load older pages, from the cache first and then from Graph
+- [x] Tests: store summaries and unread counts, HTML rendering, system event text, the `Api` against a fake Graph, and the drawn view
+- [ ] Try it for real: browse, scroll back, quit and reopen offline
 
 **M3 Push and send**
 
@@ -347,9 +353,9 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Try it for real: the tenant accepts the subscription, Graph validates the Funnel address, and a message from a colleague arrived in `comrade watch` (Dec 8, 2026). Messages in your "chat with yourself" send no notification
 - [ ] Try it after the laptop wakes from sleep
 - [ ] Compose box with `tui-textarea`; send as HTML with escaped text and `<br>` for newlines
-- [ ] Mark chat read when opened
+- [x] Mark chat read when opened, and when new messages arrive while you're looking at the chat
 - [ ] Desktop notifications for new messages in other chats
-- [ ] Status bar: live, catching up, push down, offline
+- [x] Status bar: live, connecting, push down, sleeping, sync progress, sync failed (offline shows as a failed sync)
 
 **M4 Daily-driver polish**
 

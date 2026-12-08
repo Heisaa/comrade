@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::graph::models::{Chat, ChatMessage, ChatType, ConversationMember, Sender};
 use crate::timestamp::{parse_ms, parse_opt_ms};
 use crate::{Error, Result};
+use crate::{html, system_event};
 
 /// Marks the start and end of a match in [`SearchHit::snippet`]
 /// (Unicode private-use characters, which never occur in messages).
@@ -75,8 +76,12 @@ END;
 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- my user id, tenant id, ...
 "#;
 
+/// When a message's text was last edited (`modified_at` also moves for
+/// reactions).
+const SCHEMA_V2: &str = "ALTER TABLE messages ADD COLUMN edited_at INTEGER;";
+
 /// Schema migrations; `PRAGMA user_version` is the number applied.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -256,7 +261,7 @@ impl AttachmentRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRow {
     pub chat_id: String,
     pub id: String,
@@ -264,6 +269,8 @@ pub struct MessageRow {
     pub sender: Sender,
     pub created_at: i64,
     pub modified_at: i64,
+    /// Epoch ms of the last edit to the text; `None` if never edited.
+    pub edited_at: Option<i64>,
     pub deleted_at: Option<i64>,
     pub reply_to_id: Option<String>,
     /// Always HTML; plain-text bodies are escaped on the way in.
@@ -279,6 +286,7 @@ impl MessageRow {
         let created_at = parse_ms(&m.created_date_time)?;
         let modified_at = parse_opt_ms(m.last_modified_date_time.as_deref())?.unwrap_or(created_at);
         let deleted_at = parse_opt_ms(m.deleted_date_time.as_deref())?;
+        let edited_at = parse_opt_ms(m.last_edited_date_time.as_deref())?;
         let (body_html, body_text, attachments) = if deleted_at.is_some() {
             (String::new(), String::new(), Vec::new())
         } else {
@@ -290,12 +298,12 @@ impl MessageRow {
             let (html, mut text) = match &m.body {
                 Some(body) if body.is_html() => {
                     let html = body.content.clone().unwrap_or_default();
-                    let text = html_to_text(&html);
+                    let text = html::to_text(&html);
                     (html, text)
                 }
                 Some(body) => {
                     let text = body.content.clone().unwrap_or_default();
-                    (text_to_html(&text), text)
+                    (html::text_to_html(&text), text)
                 }
                 None => (String::new(), String::new()),
             };
@@ -314,6 +322,7 @@ impl MessageRow {
             sender: m.sender(),
             created_at,
             modified_at,
+            edited_at,
             deleted_at,
             reply_to_id: m.reply_to_id.clone(),
             body_html,
@@ -343,6 +352,7 @@ impl MessageRow {
             sender,
             created_at: r.get("created_at")?,
             modified_at: r.get("modified_at")?,
+            edited_at: r.get("edited_at")?,
             deleted_at: r.get("deleted_at")?,
             reply_to_id: r.get("reply_to_id")?,
             body_html: r.get::<_, Option<String>>("body_html")?.unwrap_or_default(),
@@ -353,22 +363,6 @@ impl MessageRow {
             event_detail: r.get("event_detail")?,
         })
     }
-}
-
-/// Plain text of a message body, for search and notifications.
-pub fn html_to_text(html: &str) -> String {
-    let text = html2text::config::plain_no_decorate()
-        .string_from_read(html.as_bytes(), 10_000)
-        .unwrap_or_default();
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-    lines.join("\n").trim().to_owned()
-}
-
-fn text_to_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', "<br>")
 }
 
 // ---------------------------------------------------------------- queries
@@ -439,11 +433,23 @@ pub fn chat_title(conn: &Connection, chat_id: &str, my_user_id: Option<&str>) ->
     if let Some(topic) = topic.filter(|t| !t.trim().is_empty()) {
         return Ok(topic);
     }
-    let names: Vec<String> = members(conn, chat_id)?
+    let mut names: Vec<String> = members(conn, chat_id)?
         .into_iter()
         .filter(|m| Some(m.user_id.as_str()) != my_user_id)
         .filter_map(|m| m.display_name)
         .collect();
+    if names.is_empty() {
+        // Members not fetched (yet): the people who wrote in the chat.
+        let mut stmt = conn.prepare_cached(
+            "SELECT from_name FROM messages
+             WHERE chat_id = ?1 AND from_kind = 'user' AND from_name IS NOT NULL
+               AND COALESCE(from_id, '') != ?2
+             GROUP BY from_name ORDER BY MAX(created_at) DESC LIMIT 10",
+        )?;
+        names = stmt
+            .query_map(params![chat_id, my_user_id.unwrap_or("")], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
     Ok(match names.len() {
         0 if chat_id == "48:notes" => "Notes to self".into(),
         0 => "Chat".into(),
@@ -516,8 +522,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
         let mut upsert = tx.prepare_cached(
             "INSERT INTO messages (chat_id, id, message_type, from_kind, from_id, from_name,
                                    created_at, modified_at, deleted_at, reply_to_id,
-                                   body_html, body_text, attachments, event_detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                   body_html, body_text, attachments, event_detail, edited_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT (chat_id, id) DO UPDATE SET
                message_type = excluded.message_type,
                from_kind = excluded.from_kind,
@@ -530,7 +536,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                body_html = excluded.body_html,
                body_text = excluded.body_text,
                attachments = excluded.attachments,
-               event_detail = excluded.event_detail
+               event_detail = excluded.event_detail,
+               edited_at = excluded.edited_at
              WHERE excluded.modified_at >= messages.modified_at",
         )?;
         let mut cursor = tx.prepare_cached(
@@ -557,6 +564,7 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                 m.body_text,
                 attachments,
                 m.event_detail,
+                m.edited_at,
             ])?;
             cursor.execute(params![m.chat_id, m.modified_at, m.created_at])?;
         }
@@ -584,6 +592,159 @@ pub fn messages_before(
         MessageRow::from_sql,
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every message created at or after `from`, oldest first.
+pub fn messages_from(conn: &Connection, chat_id: &str, from: i64) -> Result<Vec<MessageRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT * FROM messages WHERE chat_id = ?1 AND created_at >= ?2 ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map(params![chat_id, from], MessageRow::from_sql)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// When the oldest cached message in a chat was created.
+pub fn oldest_message_at(conn: &Connection, chat_id: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MIN(created_at) FROM messages WHERE chat_id = ?1",
+        [chat_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// When the newest cached message in a chat was created.
+pub fn newest_message_at(conn: &Connection, chat_id: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MAX(created_at) FROM messages WHERE chat_id = ?1",
+        [chat_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Move your read marker forward (never back).
+pub fn set_last_read(conn: &Connection, chat_id: &str, at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE chats SET last_read_at = MAX(COALESCE(last_read_at, ?2), ?2) WHERE id = ?1",
+        params![chat_id, at],
+    )?;
+    Ok(())
+}
+
+/// A cached user's display name.
+pub fn user_name(conn: &Connection, user_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT display_name FROM users WHERE id = ?1",
+            [user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// A system event in words, with names from the cache.
+pub fn describe_event(conn: &Connection, row: &MessageRow, my_user_id: Option<&str>) -> String {
+    row.event_detail
+        .as_deref()
+        .and_then(|detail| {
+            system_event::describe(detail, my_user_id, |id| user_name(conn, id).ok().flatten())
+        })
+        .unwrap_or_else(|| {
+            if row.body_text.is_empty() {
+                "System event".to_owned()
+            } else {
+                row.body_text.clone()
+            }
+        })
+}
+
+/// A chat as the chat list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSummary {
+    pub id: String,
+    pub chat_type: ChatType,
+    pub title: String,
+    pub last_message_at: Option<i64>,
+    /// Messages from others since you last read the chat.
+    pub unread: u32,
+    /// There may be more unread messages than `unread`: the cache doesn't
+    /// reach back to your read marker, or the newest message isn't
+    /// fetched yet.
+    pub unread_more: bool,
+    /// "Robin: see you then", from the newest cached message.
+    pub preview: Option<String>,
+}
+
+/// Every chat for the chat list, most recent first.
+pub fn chat_summaries(conn: &Connection, my_user_id: Option<&str>) -> Result<Vec<ChatSummary>> {
+    let me = my_user_id.unwrap_or("");
+    let mut unread_stmt = conn.prepare_cached(
+        "SELECT COUNT(*) FROM messages
+         WHERE chat_id = ?1 AND created_at > ?2 AND deleted_at IS NULL
+           AND message_type = 'message' AND from_kind IS NOT NULL
+           AND COALESCE(from_id, '') != ?3",
+    )?;
+    let mut range_stmt = conn.prepare_cached(
+        "SELECT MIN(created_at), MAX(created_at) FROM messages WHERE chat_id = ?1",
+    )?;
+    let mut newest_stmt = conn.prepare_cached(
+        "SELECT * FROM messages WHERE chat_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )?;
+    let mut out = Vec::new();
+    for chat in chats(conn)? {
+        let (oldest, newest): (Option<i64>, Option<i64>) =
+            range_stmt.query_row([&chat.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (unread, unread_more) = match (chat.last_read_at, chat.last_message_at) {
+            (Some(read), Some(last)) if last > read => {
+                let count: u32 = unread_stmt.query_row(params![chat.id, read, me], |r| r.get(0))?;
+                let not_fetched = newest.is_none_or(|n| n < last);
+                let beyond_cache = oldest.is_some_and(|o| o > read) && count >= 50;
+                (count, not_fetched || beyond_cache)
+            }
+            _ => (0, false),
+        };
+        let preview = newest_stmt
+            .query_row([&chat.id], MessageRow::from_sql)
+            .optional()?
+            .map(|m| preview(conn, &chat, &m, my_user_id));
+        out.push(ChatSummary {
+            title: chat_title(conn, &chat.id, my_user_id)?,
+            id: chat.id,
+            chat_type: chat.chat_type,
+            last_message_at: chat.last_message_at,
+            unread,
+            unread_more,
+            preview,
+        });
+    }
+    Ok(out)
+}
+
+fn preview(conn: &Connection, chat: &ChatRow, m: &MessageRow, my_user_id: Option<&str>) -> String {
+    if m.deleted_at.is_some() {
+        return "Message deleted".to_owned();
+    }
+    if m.sender == Sender::System {
+        return describe_event(conn, m, my_user_id);
+    }
+    let first_line = m
+        .body_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mine = my_user_id.is_some() && m.sender.id() == my_user_id;
+    let who = if mine {
+        Some("You")
+    } else if chat.chat_type == ChatType::OneOnOne {
+        None
+    } else {
+        m.sender.name().and_then(|n| n.split_whitespace().next())
+    };
+    match who {
+        Some(who) => format!("{who}: {first_line}"),
+        None => first_line.to_owned(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -684,6 +845,7 @@ mod tests {
             },
             created_at: created,
             modified_at: modified,
+            edited_at: None,
             deleted_at: None,
             reply_to_id: None,
             body_html: format!("<p>{text}</p>"),
@@ -744,6 +906,8 @@ mod tests {
         let first = &rows[0];
         assert_eq!(first.created_at, 1_614_618_259_349);
         assert_eq!(first.modified_at, 1_614_618_302_000);
+        assert_eq!(first.edited_at, Some(1_614_618_302_000));
+        assert_eq!(rows[1].edited_at, None);
         assert!(
             first
                 .body_text
@@ -1024,6 +1188,125 @@ mod tests {
         kv_set(&c, "me", "u1").unwrap();
         kv_set(&c, "me", "u2").unwrap();
         assert_eq!(kv_get(&c, "me").unwrap().as_deref(), Some("u2"));
+    }
+
+    #[test]
+    fn summaries_count_unread_from_others() {
+        let mut c = conn();
+        let me = "me";
+        let mut row = chat("c");
+        row.last_read_at = Some(150);
+        upsert_chat(&c, &row).unwrap();
+        let mut mine = msg("c", "3", 300, 300, "from me");
+        mine.sender = Sender::User {
+            id: Some(me.into()),
+            name: Some("Me".into()),
+        };
+        let mut system = msg("c", "4", 400, 400, "");
+        system.sender = Sender::System;
+        system.message_type = "systemEventMessage".into();
+        let mut deleted = msg("c", "5", 500, 500, "");
+        deleted.deleted_at = Some(500);
+        upsert_messages(
+            &mut c,
+            &[
+                msg("c", "1", 100, 100, "already read"),
+                msg("c", "2", 200, 200, "unread one\nsecond line"),
+                mine,
+                system,
+                deleted,
+                msg("c", "6", 600, 600, "unread two"),
+            ],
+        )
+        .unwrap();
+        let s = &chat_summaries(&c, Some(me)).unwrap()[0];
+        assert_eq!((s.unread, s.unread_more), (2, false));
+        assert_eq!(s.preview.as_deref(), Some("Robin: unread two"));
+        assert_eq!(s.title, "Robin");
+
+        set_last_read(&c, "c", 600).unwrap();
+        let s = &chat_summaries(&c, Some(me)).unwrap()[0];
+        assert_eq!((s.unread, s.unread_more), (0, false));
+        // The read marker never moves back.
+        set_last_read(&c, "c", 100).unwrap();
+        assert_eq!(chats(&c).unwrap()[0].last_read_at, Some(600));
+    }
+
+    #[test]
+    fn summaries_flag_messages_not_fetched_yet() {
+        let mut c = conn();
+        let mut row = chat("c");
+        row.last_read_at = Some(150);
+        upsert_chat(&c, &row).unwrap();
+        upsert_messages(&mut c, &[msg("c", "1", 100, 100, "old")]).unwrap();
+        // The chat list says there's a newer message than the cache has.
+        row.last_message_at = Some(900);
+        upsert_chat(&c, &row).unwrap();
+        let s = &chat_summaries(&c, None).unwrap()[0];
+        assert_eq!((s.unread, s.unread_more), (0, true));
+        // No read marker: nothing counts as unread.
+        upsert_chat(&c, &chat("d")).unwrap();
+        let d = chat_summaries(&c, None).unwrap();
+        let d = d.iter().find(|s| s.id == "d").unwrap();
+        assert_eq!(
+            (d.unread, d.unread_more, d.preview.as_deref()),
+            (0, false, None)
+        );
+    }
+
+    #[test]
+    fn previews() {
+        let mut c = conn();
+        let mut one = chat("one");
+        one.chat_type = ChatType::OneOnOne;
+        upsert_chat(&c, &one).unwrap();
+        upsert_chat(&c, &chat("group")).unwrap();
+        set_members(
+            &mut c,
+            "group",
+            &[MemberRow {
+                user_id: "u9".into(),
+                display_name: Some("Megan Bowen".into()),
+                email: None,
+            }],
+        )
+        .unwrap();
+        upsert_messages(&mut c, &[msg("one", "1", 100, 100, "hi there")]).unwrap();
+        let mut event = msg("group", "2", 200, 200, "");
+        event.sender = Sender::System;
+        event.event_detail = Some(
+            r##"{"@odata.type":"#microsoft.graph.membersAddedEventMessageDetail",
+                 "members":[{"id":"u9","displayName":null}],
+                 "initiator":{"user":{"id":"me"}}}"##
+                .into(),
+        );
+        upsert_messages(&mut c, &[event]).unwrap();
+        let all = chat_summaries(&c, Some("me")).unwrap();
+        let preview = |id: &str| {
+            all.iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .preview
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(preview("one"), "hi there", "no name in a 1:1 chat");
+        assert_eq!(preview("group"), "You added Megan Bowen");
+    }
+
+    #[test]
+    fn message_windows() {
+        let mut c = conn();
+        upsert_chat(&c, &chat("c")).unwrap();
+        let rows: Vec<_> = (1..=5)
+            .map(|i| msg("c", &i.to_string(), i * 100, i * 100, "x"))
+            .collect();
+        upsert_messages(&mut c, &rows).unwrap();
+        let ids = |rows: Vec<MessageRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(messages_from(&c, "c", 300).unwrap()), ["3", "4", "5"]);
+        assert_eq!(oldest_message_at(&c, "c").unwrap(), Some(100));
+        assert_eq!(newest_message_at(&c, "c").unwrap(), Some(500));
+        assert_eq!(oldest_message_at(&c, "none").unwrap(), None);
     }
 
     #[tokio::test]

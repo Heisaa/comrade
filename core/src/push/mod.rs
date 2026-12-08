@@ -59,7 +59,7 @@ pub struct PushOptions {
     pub tailscale: Tailscale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PushStatus {
     /// Checking Tailscale, starting Funnel, subscribing.
     Connecting,

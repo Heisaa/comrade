@@ -1,0 +1,728 @@
+//! The handle frontends use: send [`Command`]s, receive [`Event`]s.
+//!
+//! The core runs as one task that owns the sync state. Fetches run as
+//! their own tasks (at most [`MAX_FETCHES`] at a time, never two for the
+//! same chat) and report back to it, so the frontend never waits on Graph.
+//! `Command` and `Event` are serializable so the core can move into its own
+//! process later.
+
+use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use crate::graph::Graph;
+use crate::push::{Push, PushEvent, PushOptions, PushStatus};
+use crate::store::{self, ChatSummary, MessageRow, Store};
+use crate::{Error, Result, sync, timestamp};
+
+/// Chats fetched at the same time. Graph allows one request per second per
+/// chat, so parallel fetches are for different chats.
+const MAX_FETCHES: usize = 4;
+/// Messages shown when a chat opens, and added per "load older".
+const PAGE: u32 = 50;
+
+pub struct ApiOptions {
+    /// Your Entra user ID, from `GET /me`.
+    pub user_id: String,
+    /// Live updates; `None` runs without them.
+    pub push: Option<PushOptions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Run a catch-up sync.
+    Refresh,
+    /// Show a chat: cached messages at once, then fresh ones from Graph.
+    OpenChat { chat_id: String },
+    /// Show the page before the oldest message shown.
+    LoadOlder { chat_id: String },
+    /// Mark a chat read, in Teams too.
+    MarkRead { chat_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    /// Every chat, most recent first. Sent whenever something changes.
+    Chats(Vec<ChatSummary>),
+    /// The open chat's messages. Sent whenever they change.
+    Messages(ChatMessages),
+    Push(PushStatus),
+    Sync(SyncStatus),
+    /// Something failed that you should know about.
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessages {
+    pub chat_id: String,
+    /// Oldest first.
+    pub messages: Vec<Message>,
+    /// The chat's first message is included.
+    pub at_start: bool,
+    /// Older messages are on their way.
+    pub loading_older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub row: MessageRow,
+    /// A system event in words.
+    pub event_text: Option<String>,
+    /// You sent it.
+    pub mine: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncStatus {
+    /// `done` of `total` chats fetched; `total` is 0 while listing chats.
+    Running {
+        done: usize,
+        total: usize,
+    },
+    /// Finished at `at` (epoch ms); `failed` chats couldn't be fetched.
+    Done {
+        at: i64,
+        failed: usize,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// The running core.
+pub struct Api {
+    commands: mpsc::UnboundedSender<Command>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Api {
+    /// Start the core on the current tokio runtime. It sends the cached
+    /// chat list at once, then runs a catch-up sync.
+    pub fn start(
+        graph: Graph,
+        store: Store,
+        options: ApiOptions,
+    ) -> (Self, mpsc::UnboundedReceiver<Event>) {
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (events, event_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let core = Core {
+            graph,
+            store,
+            me: options.user_id.clone(),
+            events,
+            done_tx,
+            open: None,
+            fetches: Fetches::default(),
+            sync: SyncState::default(),
+        };
+        let task = tokio::spawn(core.run(command_rx, done_rx, options.push));
+        (Self { commands, task }, event_rx)
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Stop: delete the subscription and stop Funnel. Waits at most 12
+    /// seconds.
+    pub async fn shutdown(self) {
+        let Self { commands, mut task } = self;
+        drop(commands);
+        if tokio::time::timeout(Duration::from_secs(12), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
+}
+
+struct Core {
+    graph: Graph,
+    store: Store,
+    me: String,
+    events: mpsc::UnboundedSender<Event>,
+    done_tx: mpsc::UnboundedSender<Done>,
+    open: Option<Open>,
+    fetches: Fetches,
+    sync: SyncState,
+}
+
+/// The chat on screen.
+struct Open {
+    chat_id: String,
+    /// Messages from this time on are shown; `None` until some are cached.
+    from: Option<i64>,
+    at_start: bool,
+    loading_older: bool,
+}
+
+#[derive(Default)]
+struct Fetches {
+    queue: VecDeque<String>,
+    running: HashSet<String>,
+    /// Asked for again while running: fetch once more afterwards.
+    again: HashSet<String>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    listing: bool,
+    /// Chats this sync still has to fetch.
+    waiting: HashSet<String>,
+    total: usize,
+    failed: usize,
+    /// Asked for while running: sync once more afterwards.
+    again: bool,
+}
+
+/// Results of background work.
+enum Done {
+    Listed(Result<Vec<String>>),
+    Fetched {
+        chat_id: String,
+        result: Result<()>,
+    },
+    Older {
+        chat_id: String,
+        result: Result<bool>,
+    },
+    MarkedRead {
+        chat_id: String,
+        result: Result<()>,
+    },
+}
+
+impl Core {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut done: mpsc::UnboundedReceiver<Done>,
+        push: Option<PushOptions>,
+    ) {
+        let (push_tx, mut push_rx) = mpsc::channel(64);
+        let push = push.map(|options| Push::start(self.graph.clone(), options, push_tx));
+        let mut push_open = push.is_some();
+
+        self.emit_chats().await;
+        self.start_sync();
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.command(command).await,
+                    None => break,
+                },
+                event = push_rx.recv(), if push_open => match event {
+                    Some(event) => self.push_event(event).await,
+                    None => push_open = false,
+                },
+                Some(result) = done.recv() => self.done(result).await,
+            }
+        }
+        if let Some(push) = push {
+            push.stop().await;
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Refresh => self.start_sync(),
+            Command::OpenChat { chat_id } => {
+                self.open = Some(Open {
+                    chat_id: chat_id.clone(),
+                    from: None,
+                    at_start: false,
+                    loading_older: false,
+                });
+                self.emit_messages().await;
+                self.fetch(chat_id, true);
+            }
+            Command::LoadOlder { chat_id } => self.load_older(&chat_id).await,
+            Command::MarkRead { chat_id } => {
+                let tenant = self
+                    .store
+                    .call(|c| store::kv_get(c, "tenant"))
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(tenant) = tenant else {
+                    tracing::warn!("can't mark read before the chat list has loaded");
+                    return;
+                };
+                let (graph, store, me, done) = self.task_parts();
+                tokio::spawn(async move {
+                    let result = sync::mark_read(&graph, &store, &chat_id, &me, &tenant).await;
+                    let _ = done.send(Done::MarkedRead { chat_id, result });
+                });
+            }
+        }
+    }
+
+    async fn push_event(&mut self, event: PushEvent) {
+        match event {
+            PushEvent::Status(status) => self.emit(Event::Push(status)),
+            PushEvent::ChatChanged { chat_id } => self.fetch(chat_id, true),
+            PushEvent::CatchUp => self.start_sync(),
+        }
+    }
+
+    async fn done(&mut self, done: Done) {
+        match done {
+            Done::Listed(Ok(stale)) => {
+                self.sync.listing = false;
+                self.emit_chats().await;
+                self.sync.total = stale.len();
+                self.sync.failed = 0;
+                for chat_id in stale {
+                    self.sync.waiting.insert(chat_id.clone());
+                    self.fetch(chat_id, false);
+                }
+                if self.sync.waiting.is_empty() {
+                    self.finish_sync();
+                } else {
+                    self.sync_progress();
+                }
+            }
+            Done::Listed(Err(e)) => {
+                tracing::warn!("catch-up sync failed: {e}");
+                self.sync.listing = false;
+                self.sync.again = false;
+                self.report(&e);
+                self.emit(Event::Sync(SyncStatus::Failed {
+                    reason: e.to_string(),
+                }));
+            }
+            Done::Fetched { chat_id, result } => {
+                self.fetches.running.remove(&chat_id);
+                let failed = match result {
+                    Ok(()) => false,
+                    Err(e) => {
+                        tracing::warn!(chat = chat_id, "fetching a chat failed: {e}");
+                        self.report(&e);
+                        true
+                    }
+                };
+                self.emit_chats().await;
+                if self.is_open(&chat_id) {
+                    self.emit_messages().await;
+                }
+                if self.sync.waiting.remove(&chat_id) {
+                    self.sync.failed += usize::from(failed);
+                    if self.sync.waiting.is_empty() && !self.sync.listing {
+                        self.finish_sync();
+                    } else {
+                        self.sync_progress();
+                    }
+                }
+                if self.fetches.again.remove(&chat_id) {
+                    self.fetches.queue.push_front(chat_id);
+                }
+                self.pump();
+            }
+            Done::Older { chat_id, result } => {
+                if !self.is_open(&chat_id) {
+                    return;
+                }
+                if let Some(open) = &mut self.open {
+                    open.loading_older = false;
+                }
+                match result {
+                    Ok(at_start) => {
+                        if let Some(open) = &mut self.open {
+                            open.at_start = at_start;
+                        }
+                        self.extend_older().await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(chat = chat_id, "loading older messages failed: {e}");
+                        self.emit(Event::Error(format!("Couldn't load older messages: {e}")));
+                    }
+                }
+                self.emit_messages().await;
+            }
+            Done::MarkedRead { chat_id, result } => match result {
+                Ok(()) => self.emit_chats().await,
+                Err(e) => {
+                    tracing::warn!(chat = chat_id, "marking read failed: {e}");
+                    self.report(&e);
+                }
+            },
+        }
+    }
+
+    // ------------------------------------------------------------ sync
+
+    fn start_sync(&mut self) {
+        if self.sync.listing || !self.sync.waiting.is_empty() {
+            self.sync.again = true;
+            return;
+        }
+        self.sync.listing = true;
+        self.emit(Event::Sync(SyncStatus::Running { done: 0, total: 0 }));
+        let (graph, store, _, done) = self.task_parts();
+        tokio::spawn(async move {
+            let result = sync::list_chats(&graph, &store).await;
+            let _ = done.send(Done::Listed(result));
+        });
+    }
+
+    fn sync_progress(&self) {
+        self.emit(Event::Sync(SyncStatus::Running {
+            done: self.sync.total - self.sync.waiting.len(),
+            total: self.sync.total,
+        }));
+    }
+
+    fn finish_sync(&mut self) {
+        self.emit(Event::Sync(SyncStatus::Done {
+            at: timestamp::now_ms(),
+            failed: self.sync.failed,
+        }));
+        if std::mem::take(&mut self.sync.again) {
+            self.start_sync();
+        }
+    }
+
+    /// Queue a chat fetch; `urgent` ones (notifications, the open chat) go
+    /// first.
+    fn fetch(&mut self, chat_id: String, urgent: bool) {
+        if self.fetches.running.contains(&chat_id) {
+            self.fetches.again.insert(chat_id);
+        } else if let Some(at) = self.fetches.queue.iter().position(|c| *c == chat_id) {
+            if urgent {
+                self.fetches.queue.remove(at);
+                self.fetches.queue.push_front(chat_id);
+            }
+        } else if urgent {
+            self.fetches.queue.push_front(chat_id);
+        } else {
+            self.fetches.queue.push_back(chat_id);
+        }
+        self.pump();
+    }
+
+    fn pump(&mut self) {
+        while self.fetches.running.len() < MAX_FETCHES {
+            let Some(chat_id) = self.fetches.queue.pop_front() else {
+                break;
+            };
+            self.fetches.running.insert(chat_id.clone());
+            let (graph, store, _, done) = self.task_parts();
+            tokio::spawn(async move {
+                let result = sync::fetch_chat_changes(&graph, &store, &chat_id)
+                    .await
+                    .map(|_| ());
+                let _ = done.send(Done::Fetched { chat_id, result });
+            });
+        }
+    }
+
+    // ------------------------------------------------------------ open chat
+
+    fn is_open(&self, chat_id: &str) -> bool {
+        self.open.as_ref().is_some_and(|o| o.chat_id == chat_id)
+    }
+
+    async fn load_older(&mut self, chat_id: &str) {
+        let Some(open) = &self.open else { return };
+        if open.chat_id != chat_id || open.at_start || open.loading_older {
+            return;
+        }
+        // From the cache first; Graph when the cache runs out.
+        if self.extend_older().await >= PAGE as usize {
+            self.emit_messages().await;
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            open.loading_older = true;
+        }
+        self.emit_messages().await;
+        let (graph, store, _, done) = self.task_parts();
+        let chat_id = chat_id.to_owned();
+        tokio::spawn(async move {
+            let result = sync::fetch_older(&graph, &store, &chat_id).await;
+            let _ = done.send(Done::Older { chat_id, result });
+        });
+    }
+
+    /// Show up to a page more of cached older messages; returns how many.
+    async fn extend_older(&mut self) -> usize {
+        let Some(open) = &self.open else { return 0 };
+        let (chat_id, from) = (open.chat_id.clone(), open.from);
+        let older = self
+            .store
+            .call(move |c| store::messages_before(c, &chat_id, from, PAGE))
+            .await
+            .unwrap_or_default();
+        if let (Some(open), Some(first)) = (&mut self.open, older.first()) {
+            open.from = Some(first.created_at);
+        }
+        older.len()
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    async fn emit_chats(&self) {
+        let me = self.me.clone();
+        match self
+            .store
+            .call(move |c| store::chat_summaries(c, Some(&me)))
+            .await
+        {
+            Ok(chats) => self.emit(Event::Chats(chats)),
+            Err(e) => tracing::error!("reading the chat list failed: {e}"),
+        }
+    }
+
+    async fn emit_messages(&mut self) {
+        let Some(open) = &self.open else { return };
+        let (chat_id, from, me) = (open.chat_id.clone(), open.from, self.me.clone());
+        let result = self
+            .store
+            .call(move |c| {
+                let rows = match from {
+                    Some(from) => store::messages_from(c, &chat_id, from)?,
+                    None => store::messages_before(c, &chat_id, None, PAGE)?,
+                };
+                Ok(rows
+                    .into_iter()
+                    .map(|row| to_message(c, row, &me))
+                    .collect::<Vec<_>>())
+            })
+            .await;
+        let messages = match result {
+            Ok(messages) => messages,
+            Err(e) => {
+                tracing::error!("reading messages failed: {e}");
+                return;
+            }
+        };
+        let Some(open) = &mut self.open else { return };
+        if open.from.is_none() {
+            open.from = messages.first().map(|m| m.row.created_at);
+        }
+        let event = Event::Messages(ChatMessages {
+            chat_id: open.chat_id.clone(),
+            messages,
+            at_start: open.at_start,
+            loading_older: open.loading_older,
+        });
+        self.emit(event);
+    }
+
+    /// Tell the frontend about errors you can act on.
+    fn report(&self, e: &Error) {
+        if let Error::AuthRequired(why) = e {
+            self.emit(Event::Error(format!(
+                "Signed out ({why}). Quit and run `comrade login`."
+            )));
+        }
+    }
+
+    fn task_parts(&self) -> (Graph, Store, String, mpsc::UnboundedSender<Done>) {
+        (
+            self.graph.clone(),
+            self.store.clone(),
+            self.me.clone(),
+            self.done_tx.clone(),
+        )
+    }
+}
+
+fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message {
+    let event_text = (row.sender == crate::graph::models::Sender::System
+        && row.deleted_at.is_none())
+    .then(|| store::describe_event(conn, &row, Some(me)));
+    let mine = row.sender.id() == Some(me);
+    Message {
+        row,
+        event_text,
+        mine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{Reply, TestServer, test_graph};
+
+    const ME: &str = "48d31887-5fad-4d73-a9f5-3c356e68a038";
+    const GROUP: &str = "19:561082c0f3f847a58069deb8eb300807@thread.v2";
+    const ONE: &str = "19:8b081ef6-4792-4def-b2c9-c363a1bf41d5_48d31887-5fad-4d73-a9f5-3c356e68a038@unq.gbl.spaces";
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    }
+
+    async fn next(
+        events: &mut mpsc::UnboundedReceiver<Event>,
+        what: &str,
+        mut matches: impl FnMut(&Event) -> bool,
+    ) -> Event {
+        let wait = async {
+            loop {
+                let event = events.recv().await.expect("core stopped");
+                if matches(&event) {
+                    return event;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no {what} event"))
+    }
+
+    #[tokio::test]
+    async fn sync_open_scroll_back_and_mark_read() {
+        let (chats, members, messages) = (
+            fixture("chats.json"),
+            fixture("members.json"),
+            fixture("messages.json"),
+        );
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            if path.starts_with("/v1.0/me/chats?") {
+                Reply::json(200, &chats)
+            } else if path.ends_with("/members") {
+                Reply::json(200, &members)
+            } else if path.ends_with("/markChatReadForUser") {
+                Reply::status(204)
+            } else if path.starts_with(&format!("/v1.0/chats/{GROUP}/messages?"))
+                && path.contains("orderby=createdDateTime desc")
+                && !path.contains("createdDateTime lt")
+            {
+                Reply::json(200, &messages)
+            } else if path.contains("/messages?") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+            },
+        );
+
+        // Cached list first (empty), then the catch-up sync.
+        let first = next(&mut events, "chats", |e| matches!(e, Event::Chats(_))).await;
+        assert_eq!(first, Event::Chats(Vec::new()));
+        next(&mut events, "sync done", |e| {
+            matches!(e, Event::Sync(SyncStatus::Done { failed: 0, .. }))
+        })
+        .await;
+        api.send(Command::Refresh);
+        let mut latest = None;
+        next(&mut events, "second sync", |e| {
+            if let Event::Chats(chats) = e {
+                latest = Some(chats.clone());
+            }
+            matches!(e, Event::Sync(SyncStatus::Done { .. }))
+        })
+        .await;
+        let chats = latest.expect("chat list during the sync");
+        let group = chats.iter().find(|c| c.id == GROUP).unwrap();
+        assert_eq!(group.title, "Release planning");
+        assert_eq!((group.unread, group.unread_more), (1, false));
+        let one = chats.iter().find(|c| c.id == ONE).unwrap();
+        assert_eq!(one.title, "Robin Kline", "named after the other member");
+        assert_eq!(
+            chats.first().map(|c| c.id.as_str()),
+            Some(ONE),
+            "newest first"
+        );
+
+        // The second sync fetched nothing: both chats were up to date.
+        let message_fetches = server
+            .requests()
+            .iter()
+            .filter(|r| {
+                let path = percent_encoding::percent_decode_str(&r.path).decode_utf8_lossy();
+                path.contains(&format!("{GROUP}/messages"))
+            })
+            .count();
+        assert_eq!(message_fetches, 1);
+
+        // Open: cached messages at once, with system events in words.
+        api.send(Command::OpenChat {
+            chat_id: GROUP.into(),
+        });
+        let Event::Messages(shown) =
+            next(&mut events, "messages", |e| matches!(e, Event::Messages(_))).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(shown.messages.len(), 5);
+        assert!(!shown.at_start);
+        let event = shown
+            .messages
+            .iter()
+            .find(|m| m.row.message_type == "systemEventMessage")
+            .unwrap();
+        assert!(event.event_text.as_deref().unwrap().contains("added"));
+        assert!(shown.messages.iter().any(|m| m.mine));
+
+        // Scroll back: the cache has no more, so Graph is asked, and it has
+        // none either.
+        api.send(Command::LoadOlder {
+            chat_id: GROUP.into(),
+        });
+        next(
+            &mut events,
+            "start of chat",
+            |e| matches!(e, Event::Messages(m) if m.at_start && !m.loading_older),
+        )
+        .await;
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|r| r.path.contains("createdDateTime%20lt%20"))
+        );
+
+        // Mark read: Teams is told, and the unread count goes.
+        api.send(Command::MarkRead {
+            chat_id: GROUP.into(),
+        });
+        next(
+            &mut events,
+            "read",
+            |e| matches!(e, Event::Chats(c) if c.iter().any(|c| c.id == GROUP && c.unread == 0)),
+        )
+        .await;
+        let mark = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/markChatReadForUser"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&mark.body).unwrap();
+        assert_eq!(body["user"]["id"], ME);
+        assert_eq!(
+            body["user"]["tenantId"],
+            "2432b57b-0abd-43db-aa7b-16eadd115d34"
+        );
+
+        api.shutdown().await;
+    }
+}

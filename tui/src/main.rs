@@ -1,6 +1,8 @@
-//! `comrade`: the terminal client. Until the chat UI lands (M2) this is the
-//! setup and sign-in CLI.
+//! `comrade`: the terminal client. With no command it opens the chat view;
+//! the commands set it up, sign in and test things.
 
+mod draw;
+mod view;
 mod watch;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -85,9 +87,9 @@ async fn run(cli: Cli) -> Result<()> {
     init_logging(&paths);
 
     match cli.command {
-        None => {
+        None if !std::io::stdout().is_terminal() => {
             println!(
-                "The chat view arrives in milestone M2. For now:\n\n  \
+                "The chat view needs a terminal. Other commands:\n\n  \
                  comrade check                    set up, sign in and test Graph access\n  \
                  comrade watch                    print new messages as they arrive\n  \
                  comrade init                     change the app registration IDs\n  \
@@ -95,6 +97,11 @@ async fn run(cli: Cli) -> Result<()> {
                  comrade logout                   forget the sign-in"
             );
             Ok(())
+        }
+        None => {
+            let app = App::open(&paths).await?;
+            ensure_signed_in(&app).await?;
+            view::run(app, &paths).await
         }
         Some(Command::Init) => init(&paths),
         Some(Command::Login { device_code }) => {
@@ -115,17 +122,26 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Command::Check { device_code }) => check(&paths, device_code).await,
         Some(Command::Watch) => {
             let app = App::open(&paths).await?;
-            if let Err(Error::AuthRequired(why)) = app.auth.access_token().await {
-                eprintln!("Sign-in needed ({why}).");
-                sign_in(&app.auth, false).await?;
-            }
+            ensure_signed_in(&app).await?;
             watch::run(app, &paths).await
         }
     }
 }
 
+/// Sign in first if the stored sign-in is gone or expired. Offline is fine:
+/// the chat view works from the cache.
+async fn ensure_signed_in(app: &App) -> Result<()> {
+    match app.auth.access_token().await {
+        Err(Error::AuthRequired(why)) => {
+            eprintln!("Sign-in needed ({why}).");
+            sign_in(&app.auth, false).await
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What every command that talks to Microsoft needs.
-struct App {
+pub struct App {
     config: Config,
     auth: Arc<Auth>,
     graph: Graph,

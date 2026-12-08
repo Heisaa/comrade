@@ -1,40 +1,103 @@
-//! Bringing the cache up to date. This has the per-chat fetch that runs
-//! after a notification; the catch-up sync arrives with the chat view (M2).
+//! Bringing the cache up to date: the catch-up sync, the per-chat fetch
+//! that runs after a notification, older pages, and read markers.
 
-use crate::Result;
+use serde::Serialize;
+
 use crate::graph::Graph;
+use crate::graph::urls::MAX_PAGE;
 use crate::store::{self, ChatRow, MemberRow, MessageRow, Store};
+use crate::{Result, timestamp};
 
 /// Most pages to follow when fetching one chat's changes.
 const MAX_PAGES: usize = 5;
 
+/// First step of a catch-up sync: fetch the newest page of chats, store
+/// them with your read markers, and return the chats whose messages need
+/// fetching (new chats, and chats whose newest message is newer than the
+/// cache's).
+pub async fn list_chats(graph: &Graph, store: &Store) -> Result<Vec<String>> {
+    let page = graph.chats_page(None).await?;
+    let mut rows = Vec::with_capacity(page.value.len());
+    let mut tenant = None;
+    for chat in &page.value {
+        match ChatRow::from_graph(chat) {
+            Ok(row) => {
+                let hidden = chat
+                    .viewpoint
+                    .as_ref()
+                    .and_then(|v| v.is_hidden)
+                    .unwrap_or(false);
+                rows.push((row, hidden));
+            }
+            Err(e) => tracing::warn!(chat = chat.id, "skipping a chat: {e}"),
+        }
+        tenant = tenant.or(chat.tenant_id.clone());
+    }
+    store
+        .call(move |c| {
+            if let Some(tenant) = tenant {
+                store::kv_set(c, "tenant", &tenant)?;
+            }
+            let mut stale = Vec::new();
+            for (row, hidden) in rows {
+                // Chats you hid stay out until they get a new message.
+                if hidden && !store::chat_exists(c, &row.id)? {
+                    continue;
+                }
+                // Compare with the cache's newest message rather than the
+                // stored preview time, so a failed fetch is tried again.
+                let newest = store::newest_message_at(c, &row.id)?;
+                let needs_fetch = match (row.last_message_at, newest) {
+                    (Some(last), Some(newest)) => last > newest,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                store::upsert_chat(c, &row)?;
+                if needs_fetch {
+                    stale.push(row.id);
+                }
+            }
+            Ok(stale)
+        })
+        .await
+}
+
 /// Fetch what changed in a chat since the cache last saw it, store it, and
 /// return the messages that are new or changed, oldest first. A chat the
-/// cache doesn't know yet is fetched with its members first.
+/// cache doesn't know yet is fetched first, and members are fetched when
+/// none are cached.
 pub async fn fetch_chat_changes(
     graph: &Graph,
     store: &Store,
     chat_id: &str,
 ) -> Result<Vec<MessageRow>> {
     let id = chat_id.to_owned();
-    let (known, cursor) = store
-        .call(move |c| Ok((store::chat_exists(c, &id)?, store::chat_cursor(c, &id)?)))
+    let (known, cursor, has_members) = store
+        .call(move |c| {
+            Ok((
+                store::chat_exists(c, &id)?,
+                store::chat_cursor(c, &id)?,
+                !store::members(c, &id)?.is_empty(),
+            ))
+        })
         .await?;
     if !known {
         let chat = ChatRow::from_graph(&graph.chat(chat_id).await?)?;
-        let members: Vec<MemberRow> = graph
-            .members(chat_id)
-            .await?
-            .iter()
-            .filter_map(MemberRow::from_graph)
-            .collect();
-        let id = chat_id.to_owned();
-        store
-            .call(move |c| {
-                store::upsert_chat(c, &chat)?;
-                store::set_members(c, &id, &members)
-            })
-            .await?;
+        store.call(move |c| store::upsert_chat(c, &chat)).await?;
+    }
+    if !has_members {
+        // Only names depend on members, so a failure here isn't fatal.
+        match graph.members(chat_id).await {
+            Ok(members) => {
+                let members: Vec<MemberRow> =
+                    members.iter().filter_map(MemberRow::from_graph).collect();
+                let id = chat_id.to_owned();
+                store
+                    .call(move |c| store::set_members(c, &id, &members))
+                    .await?;
+            }
+            Err(e) => tracing::warn!(chat = chat_id, "couldn't fetch the members: {e}"),
+        }
     }
     // One millisecond of overlap, in case two edits share the cursor's
     // millisecond; storing a message twice is harmless.
@@ -60,6 +123,61 @@ pub async fn fetch_chat_changes(
         .call(move |c| store::upsert_messages(c, &rows))
         .await?;
     Ok(changed)
+}
+
+/// Fetch the page of messages older than the oldest cached one. Returns
+/// `true` once the start of the chat is reached.
+pub async fn fetch_older(graph: &Graph, store: &Store, chat_id: &str) -> Result<bool> {
+    let id = chat_id.to_owned();
+    let oldest = store
+        .call(move |c| store::oldest_message_at(c, &id))
+        .await?;
+    let page = match oldest {
+        Some(oldest) => graph.messages_before(chat_id, oldest).await?,
+        None => graph.messages_newest(chat_id).await?,
+    };
+    let at_start = page.value.len() < MAX_PAGE as usize && page.next_link.is_none();
+    let rows = page
+        .value
+        .iter()
+        .map(|m| MessageRow::from_graph(chat_id, m))
+        .collect::<Result<Vec<_>>>()?;
+    store
+        .call(move |c| store::upsert_messages(c, &rows))
+        .await?;
+    Ok(at_start)
+}
+
+/// Mark a chat read for you, in Teams and in the cache.
+pub async fn mark_read(
+    graph: &Graph,
+    store: &Store,
+    chat_id: &str,
+    user_id: &str,
+    tenant_id: &str,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct User<'a> {
+        id: &'a str,
+        tenant_id: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Body<'a> {
+        user: User<'a>,
+    }
+    let body = Body {
+        user: User {
+            id: user_id,
+            tenant_id,
+        },
+    };
+    graph
+        .post_no_content(&graph.urls.mark_read(chat_id), &body)
+        .await?;
+    let id = chat_id.to_owned();
+    let now = timestamp::now_ms();
+    store.call(move |c| store::set_last_read(c, &id, now)).await
 }
 
 #[cfg(test)]

@@ -112,7 +112,9 @@ pub struct ChatMessage {
     #[serde(default = "default_message_type")]
     pub message_type: String,
     pub created_date_time: String,
+    /// Changes with reactions too; `last_edited_date_time` is only edits.
     pub last_modified_date_time: Option<String>,
+    pub last_edited_date_time: Option<String>,
     pub deleted_date_time: Option<String>,
     pub chat_id: Option<String>,
     /// Null for system events.
@@ -161,7 +163,8 @@ pub struct Identity {
 }
 
 /// Who sent a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Sender {
     User {
         id: Option<String>,

@@ -3,7 +3,8 @@
 A small Microsoft Teams chat client in Rust, built on the official Microsoft
 Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
-Status: sign-in, Graph client, cache (M1) and live updates (most of M3). The chat view arrives in M2.
+Status: sign-in, Graph client and cache (M1), the read-only chat view (M2) and
+live updates (most of M3). Replying comes next.
 
 ## Try it
 
@@ -29,6 +30,31 @@ Status: sign-in, Graph client, cache (M1) and live updates (most of M3). The cha
    in the environment take precedence over the file, which suits direnv or
    scripts.
 
+3. Open the chat view:
+
+   ```sh
+   ./target/release/comrade
+   ```
+
+   It shows the cached chats at once, then fetches what changed. The first
+   run loads the newest 50 messages of your 50 most recent chats, which takes
+   a little while.
+
+   | Key | Chat list | Messages |
+   | --- | --- | --- |
+   | ↑ ↓ / j k | Move | Scroll a line |
+   | PgUp PgDn, Ctrl+U Ctrl+D | Move a page | Scroll a page or half page; older messages load at the top |
+   | g G / Home End | First, last chat | Oldest loaded, newest |
+   | Enter / → | Open the chat | |
+   | Esc / ← | | Back to the chat list |
+   | Tab | Switch pane | Switch pane |
+   | r | Fetch what changed (catch-up sync) | Same |
+   | q / Ctrl+C | Quit | Quit |
+
+   `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
+   messages. Opening a chat marks it read in Teams too, as the official clients
+   do.
+
 Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more).
 The refresh token is kept in the Secret Service keyring, or in
@@ -47,17 +73,16 @@ while comrade runs. One-time Tailscale setup:
    without sudo.
 3. In the admin console, disable key expiry for this machine.
 
-Then:
+Then run `comrade`: the status bar shows `● live` once notifications
+arrive. The first time, Tailscale may ask you to approve Funnel for this
+machine; comrade shows the link. New messages appear within seconds; your
+"chat with yourself" is the exception, as Graph sends no notifications for
+it. Quitting deletes the subscription and turns Funnel off.
+`comrade watch` does the same without the chat view, printing new messages
+as they arrive.
 
-```sh
-cargo run --release -- watch
-```
-
-The first time, Tailscale may ask you to approve Funnel for this machine;
-comrade shows the link. Once it says "Live", send yourself a Teams message,
-for example from your phone, and it appears within seconds. Ctrl+C deletes
-the subscription and turns Funnel off. If port 443 is taken by another
-Funnel or `tailscale serve` setup, set `funnel_port = 8443` in the config.
+If port 443 is taken by another Funnel or `tailscale serve` setup, set
+`funnel_port = 8443` in the config.
 
 ## Development
 

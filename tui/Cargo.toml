@@ -14,7 +14,11 @@ path = "src/main.rs"
 [dependencies]
 comrade-core.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width.workspace = true
