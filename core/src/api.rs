@@ -22,6 +22,10 @@ use crate::{Error, Result, sync, timestamp};
 const MAX_FETCHES: usize = 4;
 /// Messages shown when a chat opens, and added per "load older".
 const PAGE: u32 = 50;
+/// Search results returned at most.
+const SEARCH_LIMIT: u32 = 200;
+/// Messages shown above a search hit.
+const SEARCH_CONTEXT: u32 = 5;
 
 pub struct ApiOptions {
     /// Your Entra user ID, from `GET /me`.
@@ -36,8 +40,12 @@ pub enum Command {
     Refresh,
     /// Show a chat: cached messages at once, then fresh ones from Graph.
     OpenChat { chat_id: String },
+    /// Show a chat from a little before this message on (a search hit).
+    ShowMessage { chat_id: String, message_id: String },
     /// Show the page before the oldest message shown.
     LoadOlder { chat_id: String },
+    /// Search cached messages; answered with [`Event::SearchResults`].
+    Search { query: String },
     /// Mark a chat read, in Teams too.
     MarkRead { chat_id: String },
     /// Send a plain-text message. `local_id` comes back in
@@ -63,11 +71,24 @@ pub enum Event {
         chat_id: String,
         error: Option<String>,
     },
+    /// Messages matching `query`, newest first.
+    SearchResults {
+        query: String,
+        results: Vec<SearchResult>,
+    },
     /// New messages from others arrived live: worth a desktop
     /// notification, unless you're looking at that chat.
     Notify(Notification),
     /// Something failed that you should know about.
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub hit: store::SearchHit,
+    pub chat_title: String,
+    /// Sent by you.
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,7 +329,67 @@ impl Core {
                 self.emit_messages().await;
                 self.fetch(chat_id, true);
             }
+            Command::ShowMessage {
+                chat_id,
+                message_id,
+            } => {
+                let id = chat_id.clone();
+                // A few messages of context above the one asked for.
+                let from = self
+                    .store
+                    .call(move |c| {
+                        let Some(at) = store::message_created_at(c, &id, &message_id)? else {
+                            return Ok(None);
+                        };
+                        let context = store::messages_before(c, &id, Some(at), SEARCH_CONTEXT)?;
+                        Ok(Some(context.first().map_or(at, |m| m.created_at)))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                self.open = Some(Open {
+                    chat_id: chat_id.clone(),
+                    from,
+                    at_start: false,
+                    loading_older: false,
+                });
+                self.emit_messages().await;
+                self.fetch(chat_id, true);
+            }
             Command::LoadOlder { chat_id } => self.load_older(&chat_id).await,
+            Command::Search { query } => {
+                let me = self.me.clone();
+                let q = query.clone();
+                let results = self
+                    .store
+                    .call(move |c| {
+                        let mut titles = std::collections::HashMap::new();
+                        store::search(c, &q, SEARCH_LIMIT)?
+                            .into_iter()
+                            .map(|hit| {
+                                let chat_title = match titles.get(&hit.chat_id) {
+                                    Some(title) => String::clone(title),
+                                    None => {
+                                        let title = store::chat_title(c, &hit.chat_id, Some(&me))?;
+                                        titles.insert(hit.chat_id.clone(), title.clone());
+                                        title
+                                    }
+                                };
+                                let mine = hit.from_id.as_deref() == Some(me.as_str());
+                                Ok(SearchResult {
+                                    hit,
+                                    chat_title,
+                                    mine,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .await;
+                match results {
+                    Ok(results) => self.emit(Event::SearchResults { query, results }),
+                    Err(e) => tracing::warn!("search failed: {e}"),
+                }
+            }
             Command::Send {
                 chat_id,
                 text,
@@ -1034,6 +1115,87 @@ mod tests {
         };
         assert_eq!(notification.summary, "Robin Kline · Release planning");
         assert_eq!(notification.body, "Great, see you");
+        api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn search_and_show_a_hit_with_context() {
+        let server = TestServer::start(|_| Reply::json(200, r#"{"value":[]}"#)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .call(|c| {
+                store::upsert_chat(
+                    c,
+                    &store::ChatRow {
+                        id: GROUP.into(),
+                        chat_type: crate::graph::models::ChatType::Group,
+                        topic: Some("Release planning".into()),
+                        last_message_at: None,
+                        last_read_at: None,
+                    },
+                )?;
+                let rows: Vec<MessageRow> = (1..=20)
+                    .map(|i: i64| {
+                        let text = if i == 15 { "the needle".to_owned() } else { format!("hay {i}") };
+                        let from = if i == 15 { ME } else { "u2" };
+                        let m: crate::graph::models::ChatMessage = serde_json::from_value(serde_json::json!({
+                            "id": (1_700_000_000_000 + i * 1000).to_string(),
+                            "messageType": "message",
+                            "createdDateTime": crate::timestamp::format_ms(1_700_000_000_000 + i * 1000),
+                            "from": {"user": {"id": from, "displayName": "Robin Kline"}},
+                            "body": {"contentType": "text", "content": text},
+                        }))
+                        .unwrap();
+                        MessageRow::from_graph(GROUP, &m).unwrap()
+                    })
+                    .collect();
+                store::upsert_messages(c, &rows)
+            })
+            .await
+            .unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+            },
+        );
+
+        api.send(Command::Search {
+            query: "need".into(),
+        });
+        let Event::SearchResults { query, results } = next(&mut events, "results", |e| {
+            matches!(e, Event::SearchResults { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(query, "need");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].chat_title, "Release planning");
+        assert!(results[0].hit.snippet.contains("needle"));
+        assert!(results[0].mine);
+
+        api.send(Command::ShowMessage {
+            chat_id: GROUP.into(),
+            message_id: results[0].hit.message_id.clone(),
+        });
+        let Event::Messages(shown) =
+            next(&mut events, "messages", |e| matches!(e, Event::Messages(_))).await
+        else {
+            unreachable!()
+        };
+        let texts: Vec<&str> = shown
+            .messages
+            .iter()
+            .map(|m| m.row.body_text.as_str())
+            .collect();
+        assert_eq!(texts.first(), Some(&"hay 10"), "five messages of context");
+        assert_eq!(texts.last(), Some(&"hay 20"), "and everything after");
         api.shutdown().await;
     }
 

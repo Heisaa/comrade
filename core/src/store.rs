@@ -622,6 +622,21 @@ pub fn messages_from(conn: &Connection, chat_id: &str, from: i64) -> Result<Vec<
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// When a cached message was created.
+pub fn message_created_at(
+    conn: &Connection,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT created_at FROM messages WHERE chat_id = ?1 AND id = ?2",
+            params![chat_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// When the oldest cached message in a chat was created.
 pub fn oldest_message_at(conn: &Connection, chat_id: &str) -> Result<Option<i64>> {
     Ok(conn.query_row(
@@ -766,29 +781,30 @@ fn preview(conn: &Connection, chat: &ChatRow, m: &MessageRow, my_user_id: Option
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub chat_id: String,
     pub message_id: String,
     pub created_at: i64,
+    pub from_id: Option<String>,
     pub from_name: Option<String>,
     /// Text around the match, with matches between [`HIGHLIGHT_START`] and
     /// [`HIGHLIGHT_END`].
     pub snippet: String,
 }
 
-/// Full-text search over cached messages, best match first. Every word
-/// must match, each as a prefix.
+/// Full-text search over cached messages, newest first. Every word must
+/// match, each as a prefix.
 pub fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
     let Some(fts) = fts_query(query) else {
         return Ok(Vec::new());
     };
     let mut stmt = conn.prepare_cached(
-        "SELECT m.chat_id, m.id, m.created_at, m.from_name,
+        "SELECT m.chat_id, m.id, m.created_at, m.from_id, m.from_name,
                 snippet(messages_fts, 0, ?3, ?4, '…', 12)
          FROM messages_fts JOIN messages m ON m.pk = messages_fts.rowid
          WHERE messages_fts MATCH ?1 AND m.deleted_at IS NULL
-         ORDER BY bm25(messages_fts), m.created_at DESC
+         ORDER BY m.created_at DESC, m.id DESC
          LIMIT ?2",
     )?;
     let rows = stmt.query_map(
@@ -803,8 +819,9 @@ pub fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<SearchHi
                 chat_id: r.get(0)?,
                 message_id: r.get(1)?,
                 created_at: r.get(2)?,
-                from_name: r.get(3)?,
-                snippet: r.get(4)?,
+                from_id: r.get(3)?,
+                from_name: r.get(4)?,
+                snippet: r.get(5)?,
             })
         },
     )?;
@@ -1101,6 +1118,23 @@ mod tests {
             hit.snippet,
             format!("deployment {HIGHLIGHT_START}finished{HIGHLIGHT_END}")
         );
+    }
+
+    #[test]
+    fn search_is_newest_first() {
+        let mut c = conn();
+        upsert_messages(
+            &mut c,
+            &[
+                msg("c", "1", 1, 1, "release release release"),
+                msg("c", "2", 3, 3, "the release"),
+                msg("c", "3", 2, 2, "release"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(hits(&c, "release"), ["2", "3", "1"]);
+        assert_eq!(message_created_at(&c, "c", "3").unwrap(), Some(2));
+        assert_eq!(message_created_at(&c, "c", "9").unwrap(), None);
     }
 
     #[test]

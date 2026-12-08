@@ -55,6 +55,7 @@ updates, replying and desktop notifications (M3).
    | Enter | Open the chat | Write | Send |
    | Alt+Enter | | | New line |
    | i | | Write | |
+   | / | Search | Search | |
    | Tab | Write | Write | Scroll with j/k |
    | Esc | | Back to the chat list | Back to the chat list |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
@@ -63,6 +64,12 @@ updates, replying and desktop notifications (M3).
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
    messages. Opening a chat marks it read in Teams too, as the official clients
    do.
+
+   `/` searches the messages comrade has cached: those from its first run
+   on, and older ones you have scrolled back to. Every word matches as a
+   prefix, and results come newest first. ↑↓ choose a result, Enter shows it
+   in its chat with a bar beside it, Esc goes back to the results and Esc
+   again closes the search.
 
 Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more).

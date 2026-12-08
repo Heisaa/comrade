@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
-use comrade_core::api::{Api, ApiOptions, ChatMessages, Command, Event, Message, SyncStatus};
+use comrade_core::api::{
+    Api, ApiOptions, ChatMessages, Command, Event, Message, SearchResult, SyncStatus,
+};
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::paths::Paths;
 use comrade_core::push::{PushOptions, PushStatus, Tailscale};
@@ -31,6 +33,7 @@ pub enum Focus {
     Chats,
     Messages,
     Compose,
+    Search,
 }
 
 pub struct Ui {
@@ -38,6 +41,8 @@ pub struct Ui {
     pub list: ListState,
     pub focus: Focus,
     pub open: Option<OpenChat>,
+    /// The search pane, shown instead of the chat list while open.
+    pub search: Option<Search>,
     pub compose: TextArea<'static>,
     /// Messages on their way to Graph.
     pub pending: Vec<Pending>,
@@ -69,8 +74,19 @@ pub struct OpenChat {
     pub rendered: Option<Rendered>,
     /// The draw reached the top and wants older messages.
     pub wants_older: bool,
+    /// Scroll to this message once it's drawn (a search hit).
+    pub jump_to: Option<String>,
+    /// Mark this message (a search hit).
+    pub highlight: Option<String>,
     older_requested: bool,
     mark_read_sent: bool,
+}
+
+#[derive(Default)]
+pub struct Search {
+    pub query: String,
+    pub results: Vec<SearchResult>,
+    pub list: ListState,
 }
 
 pub struct Pending {
@@ -90,6 +106,8 @@ impl OpenChat {
             version: 0,
             rendered: None,
             wants_older: false,
+            jump_to: None,
+            highlight: None,
             older_requested: false,
             mark_read_sent: false,
         }
@@ -213,6 +231,7 @@ impl Ui {
             list: ListState::default(),
             focus: Focus::Chats,
             open: None,
+            search: None,
             compose: compose_box(Vec::new()),
             pending: Vec::new(),
             push: None,
@@ -284,6 +303,12 @@ impl Ui {
                     ));
                 }
             }
+            Event::SearchResults { query, results } => {
+                if let Some(search) = self.search.as_mut().filter(|s| s.query == query) {
+                    search.list.select((!results.is_empty()).then_some(0));
+                    search.results = results;
+                }
+            }
             Event::Notify(notification) => {
                 if self.looking_at() == Some(notification.chat_id.as_str()) {
                     return;
@@ -314,6 +339,13 @@ impl Ui {
                 self.compose
                     .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
             }
+            Input::Paste(text) if self.focus == Focus::Search => {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some(search) = &mut self.search {
+                    search.query.push_str(&line);
+                }
+                self.search_changed(api);
+            }
             Input::FocusGained => {
                 self.window_focused = true;
                 self.mark_read_if_looking(api);
@@ -338,7 +370,12 @@ impl Ui {
             KeyCode::Char('l') if ctrl => terminal.clear()?,
             KeyCode::Char('r') if ctrl => api.send(Command::Refresh),
             _ if self.focus == Focus::Compose => self.compose_key(key, api),
+            _ if self.focus == Focus::Search => self.search_key(key, ctrl, api),
             KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('/') => {
+                self.search.get_or_insert_default();
+                self.focus = Focus::Search;
+            }
             KeyCode::Char('r') => api.send(Command::Refresh),
             KeyCode::Tab | KeyCode::BackTab => {
                 if self.open.is_some() {
@@ -359,7 +396,7 @@ impl Ui {
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Esc | KeyCode::BackTab => self.focus = Focus::Chats,
+            KeyCode::Esc | KeyCode::BackTab => self.focus = self.left_pane(),
             KeyCode::Tab => self.focus = Focus::Messages,
             KeyCode::Enter if newline => self.compose.insert_newline(),
             KeyCode::Enter => self.send(api),
@@ -404,7 +441,7 @@ impl Ui {
         let half = (self.page_height / 2).max(1);
         match key.code {
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = Focus::Chats;
+                self.focus = self.left_pane();
                 return;
             }
             KeyCode::Enter | KeyCode::Char('i') if self.open.is_some() => {
@@ -440,7 +477,15 @@ impl Ui {
 
     fn open_selected(&mut self, api: &Api) {
         let Some(id) = self.selected_id() else { return };
-        if self.open.as_ref().is_none_or(|o| o.id != id) {
+        self.open_chat(id, None, api);
+        self.focus = Focus::Compose;
+        self.mark_read_if_looking(api);
+    }
+
+    /// Show a chat, or a message in it.
+    fn open_chat(&mut self, id: String, message: Option<String>, api: &Api) {
+        let switching = self.open.as_ref().is_none_or(|o| o.id != id);
+        if switching {
             // Keep what you were writing in the chat you leave.
             if let Some(old) = &self.open
                 && !self.compose.is_empty()
@@ -449,11 +494,106 @@ impl Ui {
                     .insert(old.id.clone(), self.compose.lines().to_vec());
             }
             self.compose = compose_box(self.drafts.remove(&id).unwrap_or_default());
-            self.open = Some(OpenChat::new(id.clone()));
-            api.send(Command::OpenChat { chat_id: id });
         }
-        self.focus = Focus::Compose;
-        self.mark_read_if_looking(api);
+        if !switching
+            && message.is_none()
+            && let Some(open) = &mut self.open
+        {
+            // Back from a search hit to the chat itself: newest messages.
+            if open.highlight.take().is_some() {
+                open.jump_to = None;
+                open.scroll = 0;
+            }
+        }
+        if switching || message.is_some() {
+            let mut open = OpenChat::new(id.clone());
+            open.jump_to = message.clone();
+            open.highlight = message.clone();
+            self.open = Some(open);
+            api.send(match message {
+                Some(message_id) => Command::ShowMessage {
+                    chat_id: id.clone(),
+                    message_id,
+                },
+                None => Command::OpenChat {
+                    chat_id: id.clone(),
+                },
+            });
+        }
+        if let Some(index) = self.chats.iter().position(|c| c.id == id) {
+            self.list.select(Some(index));
+        }
+    }
+
+    /// Where Esc goes from the right side: the search results if open.
+    fn left_pane(&self) -> Focus {
+        if self.search.is_some() {
+            Focus::Search
+        } else {
+            Focus::Chats
+        }
+    }
+
+    fn search_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let count = search.results.len();
+        let current = search.list.selected().unwrap_or(0);
+        match key.code {
+            KeyCode::Esc => {
+                self.search = None;
+                self.focus = Focus::Chats;
+            }
+            KeyCode::Enter => {
+                let Some(hit) = search.list.selected().and_then(|i| search.results.get(i)) else {
+                    return;
+                };
+                let (chat_id, message_id) = (hit.hit.chat_id.clone(), hit.hit.message_id.clone());
+                self.open_chat(chat_id, Some(message_id), api);
+                self.focus = Focus::Messages;
+            }
+            KeyCode::Tab if self.open.is_some() => self.focus = Focus::Messages,
+            KeyCode::Up => search.list.select(Some(current.saturating_sub(1))),
+            KeyCode::Char('p') if ctrl => search.list.select(Some(current.saturating_sub(1))),
+            KeyCode::Down if count > 0 => search.list.select(Some((current + 1).min(count - 1))),
+            KeyCode::Char('n') if ctrl && count > 0 => {
+                search.list.select(Some((current + 1).min(count - 1)))
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                self.search_changed(api);
+            }
+            KeyCode::Char('u') if ctrl => {
+                search.query.clear();
+                self.search_changed(api);
+            }
+            KeyCode::Char('w') if ctrl => {
+                let kept = search.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                search.query.truncate(kept);
+                self.search_changed(api);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                search.query.push(c);
+                self.search_changed(api);
+            }
+            _ => {}
+        }
+    }
+
+    /// Search again for the new query; results come back as an event.
+    fn search_changed(&mut self, api: &Api) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.query.trim().is_empty() {
+            search.results.clear();
+            search.list.select(None);
+        } else {
+            api.send(Command::Search {
+                query: search.query.clone(),
+            });
+        }
     }
 
     fn send(&mut self, api: &Api) {
@@ -497,7 +637,7 @@ impl Ui {
     /// The chat on screen while you're in its pane and the window has
     /// focus.
     fn looking_at(&self) -> Option<&str> {
-        if self.focus == Focus::Chats || !self.window_focused {
+        if matches!(self.focus, Focus::Chats | Focus::Search) || !self.window_focused {
             return None;
         }
         self.open.as_ref().map(|o| o.id.as_str())
@@ -660,6 +800,71 @@ mod tests {
         ui.compose = compose_box(vec!["  ".into(), String::new()]);
         ui.send(&api);
         assert!(ui.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_shows_a_hit_and_esc_goes_back() {
+        use comrade_core::api::SearchResult;
+        use comrade_core::store::SearchHit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let api = offline_api(&dir);
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a"), chat("b")];
+        ui.search = Some(Search::default());
+        ui.focus = Focus::Search;
+        let key = |code| KeyEvent::from(code);
+        for c in "build gx".chars() {
+            ui.search_key(key(KeyCode::Char(c)), false, &api);
+        }
+        ui.search_key(key(KeyCode::Backspace), false, &api);
+        assert_eq!(ui.search.as_ref().unwrap().query, "build g");
+
+        let result = |chat: &str, id: &str| SearchResult {
+            hit: SearchHit {
+                chat_id: chat.into(),
+                message_id: id.into(),
+                created_at: 0,
+                from_id: None,
+                from_name: None,
+                snippet: String::new(),
+            },
+            chat_title: chat.into(),
+            mine: false,
+        };
+        let results = |query: &str| Event::SearchResults {
+            query: query.into(),
+            results: vec![result("a", "m1"), result("b", "m2")],
+        };
+        // Results for an earlier query are dropped.
+        ui.on_event(results("build"), &api);
+        assert!(ui.search.as_ref().unwrap().results.is_empty());
+        ui.on_event(results("build g"), &api);
+        assert_eq!(ui.search.as_ref().unwrap().list.selected(), Some(0));
+
+        ui.search_key(key(KeyCode::Down), false, &api);
+        ui.search_key(key(KeyCode::Enter), false, &api);
+        let shown = ui.open.as_ref().unwrap();
+        assert_eq!(shown.id, "b");
+        assert_eq!(shown.highlight.as_deref(), Some("m2"));
+        assert_eq!(shown.jump_to.as_deref(), Some("m2"));
+        assert_eq!(ui.focus, Focus::Messages);
+        assert_eq!(ui.list.selected(), Some(1), "the chat list follows");
+
+        // Back to the results, then out of search.
+        ui.messages_key(key(KeyCode::Esc), false, &api);
+        assert_eq!(ui.focus, Focus::Search);
+        assert_eq!(ui.search.as_ref().unwrap().list.selected(), Some(1));
+        ui.search_key(key(KeyCode::Esc), false, &api);
+        assert_eq!(ui.focus, Focus::Chats);
+        assert!(ui.search.is_none());
+        assert!(ui.open.is_some(), "the chat stays open");
+
+        // Choosing the chat from the list again shows its newest messages.
+        ui.open.as_mut().unwrap().scroll = 40;
+        open(&mut ui, &api, 1);
+        let shown = ui.open.as_ref().unwrap();
+        assert_eq!((shown.highlight.as_deref(), shown.scroll), (None, 0));
     }
 
     #[tokio::test]

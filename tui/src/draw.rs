@@ -1,10 +1,10 @@
 //! Drawing the chat view.
 
-use comrade_core::api::{Message, SyncStatus};
+use comrade_core::api::{Message, SearchResult, SyncStatus};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
 use comrade_core::push::PushStatus;
-use comrade_core::store::ChatSummary;
+use comrade_core::store::{ChatSummary, HIGHLIGHT_END, HIGHLIGHT_START, MessageRow};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -34,8 +34,11 @@ const NAME_COLORS: [Color; 6] = [
 pub struct Rendered {
     width: u16,
     version: u64,
+    highlight: Option<String>,
     oldest_id: Option<String>,
     lines: Vec<Line<'static>>,
+    /// Each message's first line.
+    starts: Vec<(String, usize)>,
 }
 
 pub fn draw(frame: &mut Frame, ui: &mut Ui) {
@@ -45,13 +48,18 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
         // Too narrow for two panes: show the one in focus.
         match ui.focus {
             Focus::Chats => draw_chats(frame, main, ui),
+            Focus::Search => draw_search(frame, main, ui),
             Focus::Messages | Focus::Compose => draw_messages(frame, main, ui),
         }
     } else {
         let list_width = (main.width * 3 / 10).clamp(28, 44);
         let [left, right] =
             Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(main);
-        draw_chats(frame, left, ui);
+        if ui.search.is_some() {
+            draw_search(frame, left, ui);
+        } else {
+            draw_chats(frame, left, ui);
+        }
         draw_messages(frame, right, ui);
     }
     draw_status(frame, status, ui);
@@ -168,6 +176,217 @@ fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
     ListItem::new(vec![first, second])
 }
 
+// ---------------------------------------------------------------- search
+
+fn draw_search(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    let focused = ui.focus == Focus::Search;
+    let block = pane("Search", focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(search) = &mut ui.search else {
+        return;
+    };
+    let [input, _, list_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+    let width = usize::from(inner.width);
+    // Show the end of a long query, where you're typing.
+    let room = width.saturating_sub(3);
+    let query: String = {
+        let chars: Vec<char> = search.query.chars().collect();
+        let mut used = 0;
+        let mut start = chars.len();
+        while start > 0 && used + chars[start - 1].width().unwrap_or(0) <= room {
+            start -= 1;
+            used += chars[start].width().unwrap_or(0);
+        }
+        chars[start..].iter().collect()
+    };
+    let cursor = if focused {
+        Span::styled("▏", Style::new().fg(ACCENT))
+    } else {
+        Span::raw("")
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("/ ", Style::new().fg(ACCENT)),
+            Span::raw(query),
+            cursor,
+        ])),
+        input,
+    );
+    let empty = if search.query.trim().is_empty() {
+        Some("Type to search the messages comrade has cached.")
+    } else if search.results.is_empty() {
+        Some("No matches in the cached messages.")
+    } else {
+        None
+    };
+    if let Some(text) = empty {
+        frame.render_widget(
+            Paragraph::new(text.dim()).wrap(Wrap { trim: true }),
+            list_area,
+        );
+        return;
+    }
+    let today = today();
+    let items: Vec<ListItem> = search
+        .results
+        .iter()
+        .map(|r| result_item(r, width, today))
+        .collect();
+    let highlight = if focused {
+        Style::new().bg(Color::DarkGray)
+    } else {
+        Style::new().bg(Color::Indexed(236))
+    };
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(highlight),
+        list_area,
+        &mut search.list,
+    );
+}
+
+fn result_item(result: &SearchResult, width: usize, today: Date) -> ListItem<'static> {
+    let hit = &result.hit;
+    let time = list_time(hit.created_at, today);
+    let title = fit(&result.chat_title, width.saturating_sub(time.width() + 2));
+    let pad = width.saturating_sub(title.width() + time.width());
+    let first = Line::from(vec![
+        Span::styled(title, Style::new().bold()),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(time, Style::new().dim()),
+    ]);
+
+    // "Megan: …the build is green again…", matches highlighted, on up to
+    // two lines.
+    let mut pieces: Vec<(String, Style)> = Vec::new();
+    let name = if result.mine {
+        Some("You")
+    } else {
+        hit.from_name
+            .as_deref()
+            .and_then(|n| n.split_whitespace().next())
+    };
+    if let Some(name) = name {
+        pieces.push((format!("{name}: "), Style::new().dim()));
+    }
+    let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut matched = false;
+    for part in snippet.split([HIGHLIGHT_START, HIGHLIGHT_END]) {
+        let style = if matched {
+            Style::new().fg(ACCENT).bold()
+        } else {
+            Style::new().dim()
+        };
+        if !part.is_empty() {
+            pieces.push((part.to_owned(), style));
+        }
+        matched = !matched;
+    }
+    let mut lines = vec![first];
+    lines.extend(
+        wrap_spans(pieces, width.saturating_sub(2), 2)
+            .into_iter()
+            .map(|mut spans| {
+                spans.insert(0, Span::raw("  "));
+                Line::from(spans)
+            }),
+    );
+    ListItem::new(lines)
+}
+
+/// Word-wrap styled pieces to `width` columns, at most `max` lines; if
+/// that cuts the text, the last line ends in "…".
+fn wrap_spans(pieces: Vec<(String, Style)>, width: usize, max: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(2);
+    let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut used = 0;
+    let mut cut = false;
+    'pieces: for (text, style) in pieces {
+        for word in text.split_inclusive(' ') {
+            let mut rest = word;
+            while !rest.is_empty() {
+                let room = width - used;
+                let bare = rest.trim_end_matches(' ');
+                let line = lines.last_mut().expect("a line");
+                if rest.width() <= room {
+                    line.push(Span::styled(rest.to_owned(), style));
+                    used += rest.width();
+                    break;
+                }
+                if bare.width() <= room {
+                    // The space falls at the end of the line.
+                    line.push(Span::styled(bare.to_owned(), style));
+                    used = width;
+                    break;
+                }
+                if used == 0 {
+                    // Longer than a line: break it where the line ends.
+                    let (head, tail) = split_at_width(rest, room);
+                    line.push(Span::styled(head.to_owned(), style));
+                    rest = tail;
+                }
+                if lines.len() == max {
+                    cut = true;
+                    break 'pieces;
+                }
+                trim_end(lines.last_mut().expect("a line"));
+                lines.push(Vec::new());
+                used = 0;
+            }
+        }
+    }
+    let last = lines.last_mut().expect("a line");
+    trim_end(last);
+    if cut {
+        // Make room for the "…".
+        let used: usize = last.iter().map(|s| s.content.width()).sum();
+        let mut over = (used + 1).saturating_sub(width);
+        while over > 0 {
+            let Some(span) = last.pop() else { break };
+            let w = span.content.width();
+            if w > over {
+                let (head, _) = split_at_width(&span.content, w - over);
+                last.push(Span::styled(head.to_owned(), span.style));
+            }
+            over = over.saturating_sub(w);
+        }
+        last.push(Span::styled("…", Style::new().dim()));
+    }
+    lines
+}
+
+/// Drop spaces at the end of a line.
+fn trim_end(line: &mut Vec<Span<'static>>) {
+    while let Some(span) = line.last_mut() {
+        let trimmed = span.content.trim_end();
+        if trimmed.is_empty() {
+            line.pop();
+        } else {
+            if trimmed.len() < span.content.len() {
+                span.content = trimmed.to_owned().into();
+            }
+            break;
+        }
+    }
+}
+
+/// `s` split after `width` columns (and after at least one character).
+fn split_at_width(s: &str, width: usize) -> (&str, &str) {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += c.width().unwrap_or(0);
+        if used > width && i > 0 {
+            return s.split_at(i);
+        }
+    }
+    (s, "")
+}
+
 // ---------------------------------------------------------------- messages
 
 fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
@@ -211,12 +430,15 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         return;
     };
 
-    let stale = open
-        .rendered
-        .as_ref()
-        .is_none_or(|r| r.width != inner.width || r.version != open.version);
+    let stale = open.rendered.as_ref().is_none_or(|r| {
+        r.width != inner.width || r.version != open.version || r.highlight != open.highlight
+    });
     if stale {
-        let lines = render_messages(&open.messages, usize::from(inner.width));
+        let (lines, starts) = render_messages(
+            &open.messages,
+            usize::from(inner.width),
+            open.highlight.as_deref(),
+        );
         let oldest_id = open.messages.first().map(|m| m.row.id.clone());
         // Scrolled up and new lines arrived at the bottom: keep the view
         // where it was. (Older messages arrive at the top, which already
@@ -231,13 +453,25 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         open.rendered = Some(Rendered {
             width: inner.width,
             version: open.version,
+            highlight: open.highlight.clone(),
             oldest_id,
             lines,
+            starts,
         });
     }
     let Some(rendered) = &open.rendered else {
         return;
     };
+    let total = rendered.lines.len() + 1 + pending.len();
+    // A search hit: put it near the top, once it's there to show.
+    if let Some(target) = &open.jump_to
+        && let Some((_, line)) = rendered.starts.iter().find(|(id, _)| id == target)
+    {
+        // +1 for the line above the messages; two lines of air above it.
+        let first_visible = (line + 1).saturating_sub(2);
+        open.scroll = total.saturating_sub(height + first_visible);
+        open.jump_to = None;
+    }
 
     let top = if open.at_start {
         centered("Start of the conversation", usize::from(inner.width))
@@ -246,7 +480,6 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     } else {
         Line::default()
     };
-    let total = rendered.lines.len() + 1 + pending.len();
     open.scroll = open.scroll.min(total.saturating_sub(height));
     let start = total.saturating_sub(height + open.scroll);
     if start == 0 && !open.messages.is_empty() {
@@ -320,12 +553,24 @@ fn pending_line(text: &str, width: usize) -> Line<'static> {
 
 /// All messages as lines `width` columns wide: day separators, one header
 /// per run of messages from the same person, system events on one line.
-pub fn render_messages(messages: &[Message], width: usize) -> Vec<Line<'static>> {
+/// Also returns where each message starts; `highlight` gets a bar beside it.
+pub fn render_messages(
+    messages: &[Message],
+    width: usize,
+    highlight: Option<&str>,
+) -> (Vec<Line<'static>>, Vec<(String, usize)>) {
     let today = today();
     let body_width = width.saturating_sub(INDENT).max(10);
     let indent = || Span::raw(" ".repeat(INDENT));
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut starts = Vec::with_capacity(messages.len());
     let mut prev: Option<&Message> = None;
+    let mut finish = |lines: &mut Vec<Line<'static>>, row: &MessageRow, first: usize| {
+        starts.push((row.id.clone(), first));
+        if highlight == Some(row.id.as_str()) {
+            lines[first..].iter_mut().for_each(mark);
+        }
+    };
     for m in messages {
         let row = &m.row;
         let day = local(row.created_at).date();
@@ -343,6 +588,7 @@ pub fn render_messages(messages: &[Message], width: usize) -> Vec<Line<'static>>
             if !new_day && !prev_system {
                 lines.push(Line::default());
             }
+            let first = lines.len();
             let text = m.event_text.as_deref().unwrap_or("System event");
             let style = Style::new().dim().italic();
             for (i, part) in wrap(&format!("· {text}"), body_width)
@@ -359,6 +605,7 @@ pub fn render_messages(messages: &[Message], width: usize) -> Vec<Line<'static>>
                 };
                 lines.push(Line::from(vec![lead, Span::styled(part, style)]));
             }
+            finish(&mut lines, row, first);
             prev = Some(m);
             continue;
         }
@@ -369,10 +616,11 @@ pub fn render_messages(messages: &[Message], width: usize) -> Vec<Line<'static>>
                     && same_sender(&p.row.sender, &row.sender)
                     && row.created_at - p.row.created_at < GROUP_GAP_MS
             });
+        if !continues && !new_day {
+            lines.push(Line::default());
+        }
+        let first = lines.len();
         if !continues {
-            if !new_day {
-                lines.push(Line::default());
-            }
             let (name, style) = if m.mine {
                 ("You".to_owned(), Style::new().bold())
             } else {
@@ -426,9 +674,30 @@ pub fn render_messages(messages: &[Message], width: usize) -> Vec<Line<'static>>
                     .push(Span::styled(" (edited)", Style::new().dim()));
             }
         }
+        finish(&mut lines, row, first);
         prev = Some(m);
     }
-    lines
+    (lines, starts)
+}
+
+/// A bar in the gutter, beside a highlighted message's lines.
+fn mark(line: &mut Line<'static>) {
+    let Some(first) = line.spans.first() else {
+        return;
+    };
+    if first.content.chars().count() != INDENT {
+        return;
+    }
+    let head: String = first.content.chars().take(INDENT - 2).collect();
+    let style = first.style;
+    line.spans.splice(
+        0..1,
+        [
+            Span::styled(head, style),
+            Span::styled("▎", Style::new().fg(ACCENT)),
+            Span::raw(" "),
+        ],
+    );
 }
 
 fn same_sender(a: &Sender, b: &Sender) -> bool {
@@ -535,9 +804,10 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
     }
 
     let hints = match ui.focus {
-        Focus::Chats => "↑↓ move  ⏎ open  r refresh  q quit ",
+        Focus::Chats => "↑↓ move  ⏎ open  / search  r refresh  q quit ",
         Focus::Messages => "↑↓ PgUp PgDn scroll  i write  Esc chats  q quit ",
         Focus::Compose => "PgUp PgDn scroll  Tab messages  Ctrl+C quit ",
+        Focus::Search => "↑↓ move  ⏎ show  Esc close ",
     };
     let hints_width = u16::try_from(hints.width()).unwrap_or(u16::MAX);
     let left_width: usize = left.iter().map(|s| s.content.width()).sum();
@@ -758,7 +1028,7 @@ mod tests {
             message("4", Sender::System, day + 180_000, ""),
             message("5", robin(), day + 86_400_000, "<p>next day</p>"),
         ];
-        let lines = text(&render_messages(&messages, 60));
+        let lines = text(&render_messages(&messages, 60, None).0);
         let expected = [
             "Monday 1 December 2025",
             "12:00  Robin Kline",
@@ -789,8 +1059,6 @@ mod tests {
     #[test]
     fn whole_view() {
         use crate::view::OpenChat;
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
 
         let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
         let now = comrade_core::timestamp::now_ms();
@@ -885,18 +1153,8 @@ mod tests {
             text: "Running late".into(),
         });
 
-        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
-        terminal.draw(|f| draw(f, &mut ui)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..buffer.area.height)
-            .map(|y| {
-                (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol().to_owned())
-                    .collect::<String>()
-            })
-            .collect();
-        println!("{}", rows.join("\n"));
-        let screen = rows.join("\n");
+        let screen = screen(&mut ui, 110, 30);
+        println!("{screen}");
         for expected in [
             "sending… Running late",
             "in five",
@@ -912,6 +1170,134 @@ mod tests {
         ] {
             assert!(screen.contains(expected), "{expected:?} missing");
         }
+    }
+
+    #[test]
+    fn highlights_a_message_and_knows_where_each_starts() {
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let day = 1_764_590_400_000;
+        let messages = vec![
+            message("1", robin(), day, "<p>first</p>"),
+            message("2", robin(), day + 60_000, "<p>second</p><p>more</p>"),
+            message("3", Sender::System, day + 120_000, ""),
+        ];
+        let (lines, starts) = render_messages(&messages, 60, Some("2"));
+        let lines = text(&lines);
+        let starts: Vec<(&str, usize)> = starts.iter().map(|(id, l)| (id.as_str(), *l)).collect();
+        assert_eq!(starts, [("1", 1), ("2", 3), ("3", 6)], "{lines:#?}");
+        assert_eq!(lines[2], "       first");
+        assert_eq!(lines[3], "     ▎ second");
+        assert_eq!(lines[4], "     ▎ more");
+
+        // A message with a header gets the bar beside its time.
+        let (lines, _) = render_messages(&messages, 60, Some("1"));
+        let lines = text(&lines);
+        assert_eq!(lines[1], "12:00▎ Robin Kline");
+        assert_eq!(lines[2], "     ▎ first");
+        assert_eq!(lines[3], "       second");
+    }
+
+    #[test]
+    fn search_pane() {
+        use crate::view::Search;
+        use comrade_core::store::SearchHit;
+
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let now = comrade_core::timestamp::now_ms();
+        let mut ui = Ui::new();
+        let mut search = Search {
+            query: "build gre".into(),
+            ..Search::default()
+        };
+        search.results = vec![SearchResult {
+            hit: SearchHit {
+                chat_id: "b".into(),
+                message_id: "m1".into(),
+                created_at: now - 60_000,
+                from_id: Some("u2".into()),
+                from_name: Some("Megan Bowen".into()),
+                snippet: format!(
+                    "…the {HIGHLIGHT_START}build{HIGHLIGHT_END} is\n{HIGHLIGHT_START}green{HIGHLIGHT_END} again"
+                ),
+            },
+            chat_title: "Release planning".into(),
+            mine: false,
+        }];
+        search.list.select(Some(0));
+        ui.search = Some(search);
+        ui.focus = Focus::Search;
+
+        for width in [110, 50] {
+            let screen = screen(&mut ui, width, 12);
+            println!("{screen}");
+            for expected in [
+                "/ build gre",
+                "Release planning",
+                "Megan: …the build",
+                "⏎ show",
+            ] {
+                assert!(screen.contains(expected), "{expected:?} missing at {width}");
+            }
+            assert!(!screen.contains(HIGHLIGHT_START));
+        }
+
+        ui.search.as_mut().unwrap().results.clear();
+        assert!(screen(&mut ui, 110, 12).contains("No matches"));
+        ui.search.as_mut().unwrap().query.clear();
+        assert!(screen(&mut ui, 110, 12).contains("Type to search"));
+    }
+
+    fn screen(ui: &mut Ui, width: u16, height: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wraps_styled_pieces() {
+        let plain = |lines: Vec<Vec<Span>>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let bold = Style::new().bold();
+        let pieces = || {
+            vec![
+                ("Megan: ".to_owned(), Style::new()),
+                ("the ".to_owned(), Style::new()),
+                ("build".to_owned(), bold),
+                (" is green again today".to_owned(), Style::new()),
+            ]
+        };
+        assert_eq!(
+            plain(wrap_spans(pieces(), 16, 5)),
+            ["Megan: the build", "is green again", "today"]
+        );
+        assert_eq!(
+            plain(wrap_spans(pieces(), 16, 2)),
+            ["Megan: the build", "is green again…"]
+        );
+        assert_eq!(
+            plain(wrap_spans(pieces(), 12, 2)),
+            ["Megan: the", "build is…"]
+        );
+        // Longer than a line.
+        assert_eq!(
+            plain(wrap_spans(vec![("abcdefghij".into(), bold)], 4, 2)),
+            ["abcd", "efg…"]
+        );
     }
 
     #[test]

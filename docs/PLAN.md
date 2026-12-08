@@ -359,7 +359,7 @@ Live updates were built before M2, since the subscription was the last open ques
 
 **M4 Daily-driver polish**
 
-- [ ] Full-text search over cached messages (FTS5)
+- [x] Full-text search over cached messages (FTS5): `/` opens a search pane in place of the chat list, results come newest first with the matches highlighted, and Enter shows the hit in its chat with five messages of context above it
 - [ ] Highlight @mentions of you; unread count in the window title
 - [ ] Mark unread, synced through `markChatUnreadForUser`
 - [ ] Keybindings in the config file
