@@ -1,0 +1,6 @@
+# makepkg's clone, build directories and packages
+/comrade/
+/src/
+/pkg/
+*.pkg.tar*
+*.log

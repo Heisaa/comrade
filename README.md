@@ -4,8 +4,8 @@ A small Microsoft Teams chat client in Rust, built on the official Microsoft
 Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
 Status: sign-in, Graph client and cache (M1), the chat view (M2), live
-updates, replying and desktop notifications (M3), and search and mentions
-(M4, in progress).
+updates, replying and desktop notifications (M3), and search, mentions,
+mark unread, key bindings and an Arch package (M4).
 
 ## Try it
 
@@ -86,6 +86,24 @@ Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more).
 The refresh token is kept in the Secret Service keyring, or in
 `~/.local/state/comrade/refresh-token` (mode 0600) when no keyring is running.
+
+## Install on Arch Linux
+
+`packaging/arch/PKGBUILD` builds a `comrade-git` package from this
+repository, from the commit checked out here (so commit first):
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+It installs `/usr/bin/comrade`, with this README in `/usr/share/doc/comrade/`.
+Run `makepkg -si` again after new commits to update. Then set comrade up as
+in [Try it](#try-it), and Tailscale as in [Live updates](#live-updates).
+Optional packages: `tailscale` for live updates, a Secret Service such as
+`gnome-keyring` or `keepassxc` to keep the sign-in in a keyring, and a
+notification daemon (`mako`, `dunst`, or your desktop's own) for desktop
+notifications.
 
 ## Keys
 

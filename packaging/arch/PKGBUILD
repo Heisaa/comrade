@@ -1,0 +1,57 @@
+# comrade, built from git.
+#
+# Builds the commit checked out in the repository this file is in (until
+# there is a public one). To build from somewhere else:
+#   COMRADE_GIT=git+https://example.com/comrade.git makepkg -si
+
+pkgname=comrade-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Microsoft Teams chats in the terminal, on the Microsoft Graph API'
+arch=('x86_64' 'aarch64')
+license=('MIT OR Apache-2.0')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+optdepends=(
+  'tailscale: live updates through Tailscale Funnel'
+  'org.freedesktop.secrets: keep the sign-in in a keyring (GNOME Keyring, KeePassXC, KWallet) rather than a file'
+  'notification-daemon: desktop notifications for new messages'
+  'xdg-utils: open the browser to sign in'
+)
+provides=('comrade')
+conflicts=('comrade')
+source=("comrade::${COMRADE_GIT:-git+file://$(realpath "${startdir:-$PWD}/../..")}")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd comrade
+  local version
+  version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd comrade
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd comrade
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --package comrade-tui
+}
+
+check() {
+  cd comrade
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd comrade
+  install -Dm755 target/release/comrade -t "$pkgdir/usr/bin/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/comrade/"
+}

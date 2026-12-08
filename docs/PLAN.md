@@ -125,10 +125,13 @@ comrade/
 │   │   ├── store.rs    # SQLite thread, migrations, chat list summaries
 │   │   ├── html.rs     # message HTML to plain text and styled runs
 │   │   ├── system_event.rs  # "Robin added Megan", "Call ended · 12 min"
+│   │   ├── notify.rs   # desktop notifications over D-Bus
 │   │   ├── config.rs, paths.rs, lock.rs, timestamp.rs
 │   └── tests/fixtures/ # saved Graph JSON
 ├── tui/src/           # package comrade-tui, binary comrade: main.rs (commands),
-│                       # view.rs (state, keys), draw.rs (drawing), watch.rs
+│                       # view.rs (state, input), keys.rs (key bindings),
+│                       # draw.rs (drawing), watch.rs
+├── packaging/arch/     # PKGBUILD for comrade-git
 └── gui/src/main.rs     # package comrade-gui, added in M5
 ```
 
@@ -364,7 +367,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Highlight @mentions of you; unread count in the window title. Mentions of you (or `@everyone`) are drawn highlighted, unread ones put `@` in the chat list and "mentioned you" in the desktop notification, and the terminal title reads "(3) comrade" while three chats have unread messages
 - [x] Mark unread, synced through `markChatUnreadForUser`: `u` in the chat list toggles read and unread; in the messages it marks the chat unread and goes back to the list. The newest message from someone else becomes unread, as in the official clients
 - [x] Keybindings in the config file: `[keys]`, `[keys.compose]` and `[keys.search]` map actions to keys, replacing the defaults; the hints follow them, and mistakes stop comrade with a message before the TUI starts. `comrade init` now changes only the IDs in an existing config file, keeping your other settings
-- [ ] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README
+- [x] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README: `packaging/arch/PKGBUILD` builds `comrade-git` from this checkout until there is a public repository. Its steps were run by hand on Debian, which has no makepkg (build, tests, package contents); not yet built with makepkg on Arch
 
 **M5 GPUI frontend**
 
