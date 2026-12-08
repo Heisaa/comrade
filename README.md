@@ -56,6 +56,7 @@ updates, replying and desktop notifications (M3), and search and mentions
    | Enter | Open the chat | Write | Send |
    | Alt+Enter | | | New line |
    | i | | Write | |
+   | u | Mark read or unread | Mark unread, back to the list | |
    | / | Search | Search | |
    | Tab | Write | Write | Scroll with j/k |
    | Esc | | Back to the chat list | Back to the chat list |
@@ -67,7 +68,8 @@ updates, replying and desktop notifications (M3), and search and mentions
    everyone). Mentions of you are highlighted in the messages, and the
    terminal's title shows how many chats have unread messages, as
    "(3) comrade". Opening a chat marks it read in Teams too, as the official
-   clients do.
+   clients do, and `u` marks it unread again: its newest message from someone
+   else counts as new, in Teams as well.
 
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a

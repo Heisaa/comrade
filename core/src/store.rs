@@ -727,6 +727,40 @@ pub fn set_last_read(conn: &Connection, chat_id: &str, at: i64) -> Result<()> {
     Ok(())
 }
 
+/// Move the read marker back to `at`, to mark a chat unread.
+pub fn set_last_read_back(conn: &Connection, chat_id: &str, at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE chats SET last_read_at = MIN(COALESCE(last_read_at, ?2), ?2) WHERE id = ?1",
+        params![chat_id, at],
+    )?;
+    Ok(())
+}
+
+/// Where the read marker goes to mark a chat unread: just before its
+/// newest message from someone else, which then counts as unread (or
+/// before its newest message, if nobody else has written).
+pub fn unread_marker(conn: &Connection, chat_id: &str, my_user_id: &str) -> Result<Option<i64>> {
+    let from_others: Option<i64> = conn.query_row(
+        "SELECT MAX(created_at) FROM messages
+         WHERE chat_id = ?1 AND message_type = 'message' AND deleted_at IS NULL
+           AND from_kind IS NOT NULL AND COALESCE(from_id, '') != ?2",
+        params![chat_id, my_user_id],
+        |r| r.get(0),
+    )?;
+    let newest = match from_others {
+        Some(at) => Some(at),
+        None => conn
+            .query_row(
+                "SELECT last_message_at FROM chats WHERE id = ?1",
+                [chat_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten(),
+    };
+    Ok(newest.map(|at: i64| at - 1))
+}
+
 /// A cached user's display name.
 pub fn user_name(conn: &Connection, user_id: &str) -> Result<Option<String>> {
     Ok(conn
@@ -806,7 +840,9 @@ pub fn chat_summaries(conn: &Connection, my_user_id: Option<&str>) -> Result<Vec
     for chat in chats(conn)? {
         let (oldest, newest): (Option<i64>, Option<i64>) =
             range_stmt.query_row([&chat.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let (unread, unread_more, mentioned) = match (chat.last_read_at, chat.last_message_at) {
+        // The chat list can lag behind the messages cached since.
+        let last = chat.last_message_at.max(newest);
+        let (unread, unread_more, mentioned) = match (chat.last_read_at, last) {
             (Some(read), Some(last)) if last > read => {
                 let count: u32 = unread_stmt.query_row(params![chat.id, read, me], |r| r.get(0))?;
                 let not_fetched = newest.is_none_or(|n| n < last);
@@ -1362,9 +1398,27 @@ mod tests {
         set_last_read(&c, "c", 600).unwrap();
         let s = &chat_summaries(&c, Some(me)).unwrap()[0];
         assert_eq!((s.unread, s.unread_more), (0, false));
-        // The read marker never moves back.
+        // The read marker never moves back…
         set_last_read(&c, "c", 100).unwrap();
         assert_eq!(chats(&c).unwrap()[0].last_read_at, Some(600));
+
+        // …unless you mark the chat unread: then the newest message from
+        // someone else is unread again.
+        let at = unread_marker(&c, "c", me).unwrap();
+        assert_eq!(at, Some(599));
+        set_last_read_back(&c, "c", 599).unwrap();
+        let s = &chat_summaries(&c, Some(me)).unwrap()[0];
+        assert_eq!((s.unread, s.unread_more), (1, false));
+        set_last_read_back(&c, "c", 700).unwrap();
+        assert_eq!(chats(&c).unwrap()[0].last_read_at, Some(599));
+
+        // Nobody else wrote: just before the newest message.
+        upsert_chat(&c, &chat("quiet")).unwrap();
+        assert_eq!(unread_marker(&c, "quiet", me).unwrap(), None);
+        let mut row = chat("quiet");
+        row.last_message_at = Some(50);
+        upsert_chat(&c, &row).unwrap();
+        assert_eq!(unread_marker(&c, "quiet", me).unwrap(), Some(49));
     }
 
     #[test]

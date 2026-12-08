@@ -48,6 +48,9 @@ pub enum Command {
     Search { query: String },
     /// Mark a chat read, in Teams too.
     MarkRead { chat_id: String },
+    /// Mark a chat unread, in Teams too: its newest message from someone
+    /// else counts as unread again.
+    MarkUnread { chat_id: String },
     /// Send a plain-text message. `local_id` comes back in
     /// [`Event::Sent`]. Messages are sent one at a time, in order.
     Send {
@@ -272,8 +275,10 @@ enum Done {
         chat_id: String,
         result: Result<bool>,
     },
-    MarkedRead {
+    /// Marked read, or unread.
+    Marked {
         chat_id: String,
+        unread: bool,
         result: Result<()>,
     },
     Sent {
@@ -401,23 +406,8 @@ impl Core {
                 self.outbox.push_back((local_id, chat_id, text));
                 self.send_next();
             }
-            Command::MarkRead { chat_id } => {
-                let tenant = self
-                    .store
-                    .call(|c| store::kv_get(c, "tenant"))
-                    .await
-                    .ok()
-                    .flatten();
-                let Some(tenant) = tenant else {
-                    tracing::warn!("can't mark read before the chat list has loaded");
-                    return;
-                };
-                let (graph, store, me, done) = self.task_parts();
-                tokio::spawn(async move {
-                    let result = sync::mark_read(&graph, &store, &chat_id, &me, &tenant).await;
-                    let _ = done.send(Done::MarkedRead { chat_id, result });
-                });
-            }
+            Command::MarkRead { chat_id } => self.mark(chat_id, false).await,
+            Command::MarkUnread { chat_id } => self.mark(chat_id, true).await,
         }
     }
 
@@ -545,8 +535,16 @@ impl Core {
                 }
                 self.send_next();
             }
-            Done::MarkedRead { chat_id, result } => match result {
+            Done::Marked {
+                chat_id,
+                unread,
+                result,
+            } => match result {
                 Ok(()) => self.emit_chats().await,
+                Err(e) if unread => {
+                    tracing::warn!(chat = chat_id, "marking unread failed: {e}");
+                    self.emit(Event::Error(format!("Couldn't mark the chat unread: {e}")));
+                }
                 Err(e) => {
                     tracing::warn!(chat = chat_id, "marking read failed: {e}");
                     self.report(&e);
@@ -758,6 +756,38 @@ impl Core {
         }
     }
 
+    /// Mark a chat read or unread, in Teams and then in the cache.
+    async fn mark(&mut self, chat_id: String, unread: bool) {
+        let tenant = self
+            .store
+            .call(|c| store::kv_get(c, "tenant"))
+            .await
+            .ok()
+            .flatten();
+        let Some(tenant) = tenant else {
+            tracing::warn!("can't mark read or unread before the chat list has loaded");
+            if unread {
+                self.emit(Event::Error(
+                    "Couldn't mark the chat unread: the chat list hasn't loaded yet.".into(),
+                ));
+            }
+            return;
+        };
+        let (graph, store, me, done) = self.task_parts();
+        tokio::spawn(async move {
+            let result = if unread {
+                sync::mark_unread(&graph, &store, &chat_id, &me, &tenant).await
+            } else {
+                sync::mark_read(&graph, &store, &chat_id, &me, &tenant).await
+            };
+            let _ = done.send(Done::Marked {
+                chat_id,
+                unread,
+                result,
+            });
+        });
+    }
+
     fn task_parts(&self) -> (Graph, Store, String, mpsc::UnboundedSender<Done>) {
         (
             self.graph.clone(),
@@ -904,7 +934,9 @@ mod tests {
                 Reply::json(200, &chats)
             } else if path.ends_with("/members") {
                 Reply::json(200, &members)
-            } else if path.ends_with("/markChatReadForUser") {
+            } else if path.ends_with("/markChatReadForUser")
+                || path.ends_with("/markChatUnreadForUser")
+            {
                 Reply::status(204)
             } else if path.starts_with(&format!("/v1.0/chats/{GROUP}/messages?"))
                 && path.contains("orderby=createdDateTime desc")
@@ -1027,6 +1059,27 @@ mod tests {
             body["user"]["tenantId"],
             "2432b57b-0abd-43db-aa7b-16eadd115d34"
         );
+        assert!(body.get("lastMessageReadDateTime").is_none());
+
+        // Mark unread: Robin's message (the newest from someone else) is
+        // unread again, in Teams and here.
+        api.send(Command::MarkUnread {
+            chat_id: GROUP.into(),
+        });
+        next(
+            &mut events,
+            "unread",
+            |e| matches!(e, Event::Chats(c) if c.iter().any(|c| c.id == GROUP && c.unread == 1)),
+        )
+        .await;
+        let mark = server
+            .requests()
+            .into_iter()
+            .find(|r| r.path.ends_with("/markChatUnreadForUser"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&mark.body).unwrap();
+        assert_eq!(body["user"]["id"], ME);
+        assert_eq!(body["lastMessageReadDateTime"], "2021-03-01T17:04:19.348Z");
 
         api.shutdown().await;
     }

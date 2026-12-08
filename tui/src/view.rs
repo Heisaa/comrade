@@ -444,6 +444,18 @@ impl Ui {
                 self.open_selected(api);
                 return;
             }
+            KeyCode::Char('u') => {
+                // Toggle, as in Teams' "Mark as read" / "Mark as unread".
+                if let Some(chat) = self.chats.get(current) {
+                    let chat_id = chat.id.clone();
+                    api.send(if chat.is_unread() {
+                        Command::MarkRead { chat_id }
+                    } else {
+                        Command::MarkUnread { chat_id }
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         self.list.select(Some(target.min(count - 1)));
@@ -459,6 +471,17 @@ impl Ui {
             }
             KeyCode::Enter | KeyCode::Char('i') if self.open.is_some() => {
                 self.focus = Focus::Compose;
+                return;
+            }
+            // Mark unread and step away, or looking at the chat would
+            // mark it read again.
+            KeyCode::Char('u') if !ctrl => {
+                if let Some(open) = &self.open {
+                    api.send(Command::MarkUnread {
+                        chat_id: open.id.clone(),
+                    });
+                    self.focus = self.left_pane();
+                }
                 return;
             }
             _ => {}
@@ -897,6 +920,26 @@ mod tests {
         open(&mut ui, &api, 1);
         let shown = ui.open.as_ref().unwrap();
         assert_eq!((shown.highlight.as_deref(), shown.scroll), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn marking_unread_leaves_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = offline_api(&dir);
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        ui.focus = Focus::Messages;
+        // Ctrl+U scrolls.
+        ui.messages_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            true,
+            &api,
+        );
+        assert_eq!(ui.focus, Focus::Messages);
+        ui.messages_key(KeyEvent::from(KeyCode::Char('u')), false, &api);
+        assert_eq!(ui.focus, Focus::Chats);
+        assert!(ui.looking_at().is_none(), "so it isn't marked read again");
     }
 
     #[tokio::test]

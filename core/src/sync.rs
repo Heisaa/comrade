@@ -189,21 +189,12 @@ pub async fn mark_read(
     user_id: &str,
     tenant_id: &str,
 ) -> Result<()> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct User<'a> {
-        id: &'a str,
-        tenant_id: &'a str,
-    }
-    #[derive(Serialize)]
-    struct Body<'a> {
-        user: User<'a>,
-    }
-    let body = Body {
-        user: User {
+    let body = ReadMarker {
+        user: TeamworkUser {
             id: user_id,
             tenant_id,
         },
+        last_message_read_date_time: None,
     };
     graph
         .post_no_content(&graph.urls.mark_read(chat_id), &body)
@@ -211,6 +202,53 @@ pub async fn mark_read(
     let id = chat_id.to_owned();
     let now = timestamp::now_ms();
     store.call(move |c| store::set_last_read(c, &id, now)).await
+}
+
+/// Mark a chat unread for you, in Teams and in the cache: its newest
+/// message from someone else becomes unread, as in the official clients.
+pub async fn mark_unread(
+    graph: &Graph,
+    store: &Store,
+    chat_id: &str,
+    user_id: &str,
+    tenant_id: &str,
+) -> Result<()> {
+    let (id, me) = (chat_id.to_owned(), user_id.to_owned());
+    let at = store
+        .call(move |c| store::unread_marker(c, &id, &me))
+        .await?;
+    // Without a time, Teams marks the last message unread.
+    let body = ReadMarker {
+        user: TeamworkUser {
+            id: user_id,
+            tenant_id,
+        },
+        last_message_read_date_time: at.map(timestamp::format_ms),
+    };
+    graph
+        .post_no_content(&graph.urls.mark_unread(chat_id), &body)
+        .await?;
+    let Some(at) = at else { return Ok(()) };
+    let id = chat_id.to_owned();
+    store
+        .call(move |c| store::set_last_read_back(c, &id, at))
+        .await
+}
+
+/// Body of `markChatReadForUser` and `markChatUnreadForUser`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadMarker<'a> {
+    user: TeamworkUser<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_message_read_date_time: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TeamworkUser<'a> {
+    id: &'a str,
+    tenant_id: &'a str,
 }
 
 #[cfg(test)]

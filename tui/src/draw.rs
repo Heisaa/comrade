@@ -767,6 +767,10 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
         }
         left.push(span);
     };
+    // First: it's about what you just did, and goes with your next key.
+    if let Some(error) = &ui.error {
+        add(Span::styled(error.clone(), Style::new().fg(Color::Red)));
+    }
     if let Some(push) = &ui.push {
         add(match push {
             PushStatus::Connecting => Span::styled("◌ connecting", Style::new().fg(Color::Yellow)),
@@ -807,13 +811,10 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
         )),
         None => {}
     }
-    if let Some(error) = &ui.error {
-        add(Span::styled(error.clone(), Style::new().fg(Color::Red)));
-    }
 
     let hints = match ui.focus {
-        Focus::Chats => "↑↓ move  ⏎ open  / search  r refresh  q quit ",
-        Focus::Messages => "↑↓ PgUp PgDn scroll  i write  Esc chats  q quit ",
+        Focus::Chats => "↑↓ move  ⏎ open  u unread  / search  q quit ",
+        Focus::Messages => "↑↓ PgUp PgDn scroll  i write  u unread  Esc chats ",
         Focus::Compose => "PgUp PgDn scroll  Tab messages  Ctrl+C quit ",
         Focus::Search => "↑↓ move  ⏎ show  Esc close ",
     };
