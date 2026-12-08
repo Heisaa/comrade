@@ -134,7 +134,7 @@ comrade/
 
 Packages are prefixed `comrade-`; a package called plain `core` would collide with Rust's built-in `core` crate, and Cargo warns about it.
 
-**Core dependencies:** `tokio`, `reqwest` (rustls with the system's CA store), `serde` / `serde_json`, `keyring-core` with `zbus-secret-service-keyring-store`, `rusqlite` (bundled, with FTS5), `axum` (webhook listener, M3), `zbus` (logind sleep handling, M3), `time` (RFC 3339 parsing), `html2text`, `notify-rust` (M3), `webbrowser`, `sha2` / `base64` / `getrandom` (PKCE and random tokens), `percent-encoding` / `url`, `toml`, `thiserror`, `tracing`, `directories`. The OAuth flows are hand-written (about 300 lines) rather than the `oauth2` crate: Entra needs only two flows, and its quirks (scope on refresh, AADSTS errors) are easier to handle directly. The zbus-based keyring store is pure Rust, so building needs no libdbus headers, and it shares `zbus` with the sleep handling. Tailscale's state comes from `tailscale status --json` and `tailscale funnel status --json`, and the single-instance lock uses `std::fs::File::try_lock`.
+**Core dependencies:** `tokio`, `reqwest` (rustls with the system's CA store), `serde` / `serde_json`, `keyring-core` with `zbus-secret-service-keyring-store`, `rusqlite` (bundled, with FTS5), `axum` (webhook listener, M3), `zbus` (logind sleep handling and desktop notifications, M3), `time` (RFC 3339 parsing), `html2text`, `webbrowser`, `sha2` / `base64` / `getrandom` (PKCE and random tokens), `percent-encoding` / `url`, `toml`, `thiserror`, `tracing`, `directories`. The OAuth flows are hand-written (about 300 lines) rather than the `oauth2` crate: Entra needs only two flows, and its quirks (scope on refresh, AADSTS errors) are easier to handle directly. The zbus-based keyring store is pure Rust, so building needs no libdbus headers, and it shares `zbus` with the sleep handling. Desktop notifications call `org.freedesktop.Notifications` directly through the same `zbus` rather than `notify-rust`, which would build a second zbus version. Tailscale's state comes from `tailscale status --json` and `tailscale funnel status --json`, and the single-instance lock uses `std::fs::File::try_lock`.
 
 **Frontend dependencies:** `ratatui`, `crossterm`, `tui-textarea` and `arboard` for the TUI (for clipboard over SSH, fall back to the OSC 52 escape sequence); `gpui` and `gpui-component` pinned to one git commit for the GUI.
 
@@ -354,7 +354,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [ ] Try it after the laptop wakes from sleep
 - [x] Compose box with `ratatui-textarea` (the maintained successor of `tui-textarea`); send as HTML with escaped text and `<br>` for newlines. Sends go out one at a time in order, and are retried only on 429: after a 503 or 504 the message may already be posted. Drafts stay with their chat; a failed send goes back into the box
 - [x] Mark chat read when opened, and when new messages arrive while you're looking at the chat
-- [ ] Desktop notifications for new messages in other chats
+- [x] Desktop notifications for new messages from others that arrive live (not catch-up syncs, edits or reactions), unless you're looking at that chat; one per chat, replaced by newer messages and closed when you look; `notifications = false` turns them off
 - [x] Status bar: live, connecting, push down, sleeping, sync progress, sync failed (offline shows as a failed sync)
 
 **M4 Daily-driver polish**

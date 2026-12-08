@@ -54,7 +54,8 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
                 }
                 Some(PushEvent::ChatChanged { chat_id }) => {
                     match sync::fetch_chat_changes(&app.graph, &store, &chat_id).await {
-                        Ok(rows) => {
+                        Ok(changes) => {
+                            let rows = changes.changed;
                             tracing::info!(changed = rows.len(), "fetched a chat's changes");
                             let (id, me) = (chat_id.clone(), my_id.clone());
                             let title = store

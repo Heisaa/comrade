@@ -62,15 +62,29 @@ pub async fn list_chats(graph: &Graph, store: &Store) -> Result<Vec<String>> {
         .await
 }
 
-/// Fetch what changed in a chat since the cache last saw it, store it, and
-/// return the messages that are new or changed, oldest first. A chat the
-/// cache doesn't know yet is fetched first, and members are fetched when
-/// none are cached.
+/// What one fetch of a chat found.
+#[derive(Debug, Default)]
+pub struct ChatChanges {
+    /// New, edited or deleted messages, oldest first. Reactions count as
+    /// changes too.
+    pub changed: Vec<MessageRow>,
+    /// The messages posted since the previous fetch, oldest first. On a
+    /// chat's first fetch, only those from the last few minutes.
+    pub new: Vec<MessageRow>,
+}
+
+/// On a chat's first fetch, messages this recent count as new (someone
+/// just started the chat).
+const NEW_CHAT_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+/// Fetch what changed in a chat since the cache last saw it and store it.
+/// A chat the cache doesn't know yet is fetched first, and members are
+/// fetched when none are cached.
 pub async fn fetch_chat_changes(
     graph: &Graph,
     store: &Store,
     chat_id: &str,
-) -> Result<Vec<MessageRow>> {
+) -> Result<ChatChanges> {
     let id = chat_id.to_owned();
     let (known, cursor, has_members) = store
         .call(move |c| {
@@ -119,10 +133,19 @@ pub async fn fetch_chat_changes(
         .filter(|r| cursor.is_none_or(|c| r.modified_at > c))
         .cloned()
         .collect();
+    // The cursor is the newest change already stored, so anything created
+    // after it wasn't in the cache: edits and reactions to older messages
+    // are changes, not new messages.
+    let new_after = cursor.unwrap_or(timestamp::now_ms() - NEW_CHAT_WINDOW_MS);
+    let new = changed
+        .iter()
+        .filter(|r| r.created_at > new_after)
+        .cloned()
+        .collect();
     store
         .call(move |c| store::upsert_messages(c, &rows))
         .await?;
-    Ok(changed)
+    Ok(ChatChanges { changed, new })
 }
 
 /// Fetch the page of messages older than the oldest cached one. Returns
@@ -238,7 +261,10 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
 
         // First sight: chat, members and the newest page.
-        let first = fetch_chat_changes(&graph, &store, CHAT).await.unwrap();
+        let first = fetch_chat_changes(&graph, &store, CHAT)
+            .await
+            .unwrap()
+            .changed;
         assert_eq!(first.len(), 5);
         assert!(
             first.windows(2).all(|w| w[0].created_at <= w[1].created_at),
@@ -261,6 +287,8 @@ mod tests {
 
         // After a notification: only what changed since the cursor.
         let second = fetch_chat_changes(&graph, &store, CHAT).await.unwrap();
+        assert_eq!(second.new.len(), 1, "posted after the cursor");
+        let second = second.changed;
         let ids: Vec<_> = second.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["1614620000000"]);
         let chat_requests = server

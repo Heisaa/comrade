@@ -63,8 +63,20 @@ pub enum Event {
         chat_id: String,
         error: Option<String>,
     },
+    /// New messages from others arrived live: worth a desktop
+    /// notification, unless you're looking at that chat.
+    Notify(Notification),
     /// Something failed that you should know about.
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub chat_id: String,
+    /// "Robin Kline", or "Robin Kline · Release planning" in a group.
+    pub summary: String,
+    /// The newest messages' text, plain.
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +130,31 @@ impl Api {
         store: Store,
         options: ApiOptions,
     ) -> (Self, mpsc::UnboundedReceiver<Event>) {
+        Self::start_with(graph, store, options, None)
+    }
+
+    /// Like `start`, with change notifications fed in by a test.
+    #[cfg(test)]
+    fn start_with_fake_push(
+        graph: Graph,
+        store: Store,
+        options: ApiOptions,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<Event>,
+        mpsc::Sender<PushEvent>,
+    ) {
+        let (tx, rx) = mpsc::channel(64);
+        let (api, events) = Self::start_with(graph, store, options, Some(rx));
+        (api, events, tx)
+    }
+
+    fn start_with(
+        graph: Graph,
+        store: Store,
+        options: ApiOptions,
+        fake_push: Option<mpsc::Receiver<PushEvent>>,
+    ) -> (Self, mpsc::UnboundedReceiver<Event>) {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -133,7 +170,7 @@ impl Api {
             outbox: VecDeque::new(),
             sending: false,
         };
-        let task = tokio::spawn(core.run(command_rx, done_rx, options.push));
+        let task = tokio::spawn(core.run(command_rx, done_rx, options.push, fake_push));
         (Self { commands, task }, event_rx)
     }
 
@@ -184,6 +221,9 @@ struct Fetches {
     running: HashSet<String>,
     /// Asked for again while running: fetch once more afterwards.
     again: HashSet<String>,
+    /// Fetches a change notification asked for: their new messages are
+    /// worth a desktop notification.
+    live: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -202,7 +242,7 @@ enum Done {
     Listed(Result<Vec<String>>),
     Fetched {
         chat_id: String,
-        result: Result<()>,
+        result: Result<sync::ChatChanges>,
     },
     Older {
         chat_id: String,
@@ -225,10 +265,15 @@ impl Core {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut done: mpsc::UnboundedReceiver<Done>,
         push: Option<PushOptions>,
+        fake_push: Option<mpsc::Receiver<PushEvent>>,
     ) {
         let (push_tx, mut push_rx) = mpsc::channel(64);
         let push = push.map(|options| Push::start(self.graph.clone(), options, push_tx));
         let mut push_open = push.is_some();
+        if let Some(fake) = fake_push {
+            push_rx = fake;
+            push_open = true;
+        }
 
         self.emit_chats().await;
         self.start_sync();
@@ -295,7 +340,10 @@ impl Core {
     async fn push_event(&mut self, event: PushEvent) {
         match event {
             PushEvent::Status(status) => self.emit(Event::Push(status)),
-            PushEvent::ChatChanged { chat_id } => self.fetch(chat_id, true),
+            PushEvent::ChatChanged { chat_id } => {
+                self.fetches.live.insert(chat_id.clone());
+                self.fetch(chat_id, true);
+            }
             PushEvent::CatchUp => self.start_sync(),
         }
     }
@@ -328,8 +376,20 @@ impl Core {
             }
             Done::Fetched { chat_id, result } => {
                 self.fetches.running.remove(&chat_id);
+                // A live fetch that runs again keeps its flag for the
+                // re-run, which has the message that triggered it.
+                let live = if self.fetches.again.contains(&chat_id) {
+                    self.fetches.live.contains(&chat_id)
+                } else {
+                    self.fetches.live.remove(&chat_id)
+                };
                 let failed = match result {
-                    Ok(()) => false,
+                    Ok(changes) => {
+                        if live && !changes.new.is_empty() {
+                            self.notify(&chat_id, changes.new).await;
+                        }
+                        false
+                    }
                     Err(e) => {
                         tracing::warn!(chat = chat_id, "fetching a chat failed: {e}");
                         self.report(&e);
@@ -470,9 +530,7 @@ impl Core {
             self.fetches.running.insert(chat_id.clone());
             let (graph, store, _, done) = self.task_parts();
             tokio::spawn(async move {
-                let result = sync::fetch_chat_changes(&graph, &store, &chat_id)
-                    .await
-                    .map(|_| ());
+                let result = sync::fetch_chat_changes(&graph, &store, &chat_id).await;
                 let _ = done.send(Done::Fetched { chat_id, result });
             });
         }
@@ -594,6 +652,19 @@ impl Core {
         self.emit(event);
     }
 
+    async fn notify(&self, chat_id: &str, new: Vec<MessageRow>) {
+        let (id, me) = (chat_id.to_owned(), self.me.clone());
+        match self
+            .store
+            .call(move |c| notification(c, &id, &new, &me))
+            .await
+        {
+            Ok(Some(notification)) => self.emit(Event::Notify(notification)),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("building a notification failed: {e}"),
+        }
+    }
+
     /// Tell the frontend about errors you can act on.
     fn report(&self, e: &Error) {
         if let Error::AuthRequired(why) = e {
@@ -611,6 +682,68 @@ impl Core {
             self.done_tx.clone(),
         )
     }
+}
+
+/// Longest notification body, in characters.
+const NOTIFICATION_TEXT: usize = 300;
+
+/// A notification for the messages others posted among `new`; `None` if
+/// there are none (only yours, system events, deletions).
+fn notification(
+    conn: &rusqlite::Connection,
+    chat_id: &str,
+    new: &[MessageRow],
+    me: &str,
+) -> Result<Option<Notification>> {
+    use crate::graph::models::{ChatType, Sender};
+    let from_others: Vec<&MessageRow> = new
+        .iter()
+        .filter(|m| {
+            m.message_type == "message"
+                && m.deleted_at.is_none()
+                && m.sender != Sender::System
+                && m.sender.id() != Some(me)
+        })
+        .collect();
+    let Some(last) = from_others.last() else {
+        return Ok(None);
+    };
+    let sender = last.sender.name().unwrap_or("Someone");
+    let group = store::chat(conn, chat_id)?.is_some_and(|c| c.chat_type != ChatType::OneOnOne);
+    let summary = if group {
+        format!("{sender} · {}", store::chat_title(conn, chat_id, Some(me))?)
+    } else {
+        sender.to_owned()
+    };
+    // The last three, each with its sender's first name when several
+    // people wrote.
+    let several = from_others
+        .iter()
+        .any(|m| m.sender.name() != last.sender.name());
+    let recent = &from_others[from_others.len().saturating_sub(3)..];
+    let lines: Vec<String> = recent
+        .iter()
+        .map(|m| {
+            let text = if m.body_text.trim().is_empty() {
+                "New message".to_owned()
+            } else {
+                m.body_text.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            match m.sender.name().and_then(|n| n.split_whitespace().next()) {
+                Some(first) if several => format!("{first}: {text}"),
+                _ => text,
+            }
+        })
+        .collect();
+    let mut body = lines.join("\n");
+    if body.chars().count() > NOTIFICATION_TEXT {
+        body = body.chars().take(NOTIFICATION_TEXT - 1).collect::<String>() + "…";
+    }
+    Ok(Some(Notification {
+        chat_id: chat_id.to_owned(),
+        summary,
+        body,
+    }))
 }
 
 fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message {
@@ -801,6 +934,166 @@ mod tests {
         );
 
         api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notifies_about_new_messages_from_others_only_when_live() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Cached: one message at T0. Graph then has a reaction to it, a new
+        // message from Robin and one from you; later one more from Robin.
+        const T0: &str = "2025-12-06T05:00:00Z";
+        let message = |id: &str, created: &str, modified: &str, from: &str, html: &str| {
+            serde_json::json!({
+                "id": id, "messageType": "message",
+                "createdDateTime": created, "lastModifiedDateTime": modified,
+                "from": {"user": {"id": from, "displayName": if from == ME { "Megan Bowen" } else { "Robin Kline" }}},
+                "body": {"contentType": "html", "content": html},
+            })
+        };
+        let first = serde_json::json!({"value": [
+            message("1764997200000", T0, "2025-12-06T05:09:00Z", "u2", "<p>old, now with a reaction</p>"),
+            message("1764997740000", "2025-12-06T05:09:00Z", "2025-12-06T05:09:00Z", "u2", "<p>Are you <b>coming</b>?</p>"),
+            message("1764997800000", "2025-12-06T05:10:00Z", "2025-12-06T05:10:00Z", ME, "<p>yes</p>"),
+        ]})
+        .to_string();
+        let second = serde_json::json!({"value": [
+            message("1764997860000", "2025-12-06T05:11:00Z", "2025-12-06T05:11:00Z", "u2", "<p>Great, see you</p>"),
+        ]})
+        .to_string();
+        let calls = AtomicUsize::new(0);
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            if path.contains("/messages?") && path.contains("lastModifiedDateTime gt") {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Reply::json(200, &first),
+                    _ => Reply::json(200, &second),
+                }
+            } else {
+                Reply::json(200, r#"{"value":[]}"#)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        let cached = message("1764997200000", T0, T0, "u2", "<p>old</p>");
+        store
+            .call(move |c| {
+                store::upsert_chat(
+                    c,
+                    &store::ChatRow {
+                        id: GROUP.into(),
+                        chat_type: crate::graph::models::ChatType::Group,
+                        topic: Some("Release planning".into()),
+                        last_message_at: None,
+                        last_read_at: None,
+                    },
+                )?;
+                let m: crate::graph::models::ChatMessage = serde_json::from_value(cached).unwrap();
+                store::upsert_messages(c, &[MessageRow::from_graph(GROUP, &m)?])
+            })
+            .await
+            .unwrap();
+        let (api, mut events, push) = Api::start_with_fake_push(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+            },
+        );
+
+        // Opening the chat fetches the new messages: no notification, since
+        // no change notification asked for the fetch.
+        api.send(Command::OpenChat {
+            chat_id: GROUP.into(),
+        });
+        let mut notified = false;
+        next(&mut events, "fetched messages", |e| {
+            notified |= matches!(e, Event::Notify(_));
+            matches!(e, Event::Messages(m) if m.messages.len() == 3)
+        })
+        .await;
+        assert!(!notified);
+
+        // A change notification: Robin's next message is worth one.
+        push.send(PushEvent::ChatChanged {
+            chat_id: GROUP.into(),
+        })
+        .await
+        .unwrap();
+        let Event::Notify(notification) = next(&mut events, "notification", |e| {
+            matches!(e, Event::Notify(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(notification.summary, "Robin Kline · Release planning");
+        assert_eq!(notification.body, "Great, see you");
+        api.shutdown().await;
+    }
+
+    #[test]
+    fn notification_text() {
+        use crate::graph::models::Sender;
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        store::prepare(&mut c).unwrap();
+        store::upsert_chat(
+            &c,
+            &store::ChatRow {
+                id: ONE.into(),
+                chat_type: crate::graph::models::ChatType::OneOnOne,
+                topic: None,
+                last_message_at: None,
+                last_read_at: None,
+            },
+        )
+        .unwrap();
+        let row = |id: &str, from: &str, name: &str, text: &str| MessageRow {
+            chat_id: ONE.into(),
+            id: id.into(),
+            message_type: "message".into(),
+            sender: Sender::User {
+                id: Some(from.into()),
+                name: Some(name.into()),
+            },
+            created_at: 1,
+            modified_at: 1,
+            edited_at: None,
+            deleted_at: None,
+            reply_to_id: None,
+            body_html: String::new(),
+            body_text: text.into(),
+            attachments: Vec::new(),
+            event_detail: None,
+        };
+        // Only yours: nothing.
+        let mine = [row("1", ME, "Megan Bowen", "hi")];
+        assert_eq!(notification(&c, ONE, &mine, ME).unwrap(), None);
+        // A 1:1 chat: the sender's name; whitespace collapsed; the last three.
+        let new = [
+            row("1", "u2", "Robin Kline", "one"),
+            row("2", "u2", "Robin Kline", "two\n\nlines"),
+            row("3", "u2", "Robin Kline", "three"),
+            row("4", "u2", "Robin Kline", "four"),
+        ];
+        let n = notification(&c, ONE, &new, ME).unwrap().unwrap();
+        assert_eq!(n.summary, "Robin Kline");
+        assert_eq!(n.body, "two lines\nthree\nfour");
+        // Several people: first names on each line; long text cut.
+        let long = "x".repeat(400);
+        let new = [
+            row("1", "u3", "Adele Vance", "hi"),
+            row("2", "u2", "Robin Kline", &long),
+        ];
+        let n = notification(&c, ONE, &new, ME).unwrap().unwrap();
+        assert!(n.body.starts_with("Adele: hi\nRobin: xxx"));
+        assert_eq!(n.body.chars().count(), NOTIFICATION_TEXT);
+        assert!(n.body.ends_with('…'));
     }
 
     #[tokio::test]

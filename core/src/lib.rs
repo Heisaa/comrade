@@ -10,6 +10,7 @@ pub mod config;
 pub mod graph;
 pub mod html;
 pub mod lock;
+pub mod notify;
 pub mod paths;
 pub mod push;
 pub mod store;

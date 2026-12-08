@@ -31,6 +31,8 @@ pub struct Config {
     pub listen_port: u16,
     /// Public HTTPS port for Funnel: 443, 8443 or 10000.
     pub funnel_port: u16,
+    /// Desktop notifications for new messages.
+    pub notifications: bool,
 }
 
 /// The file as written; every key optional so the IDs can come from the
@@ -42,6 +44,7 @@ struct FileConfig {
     tenant_id: Option<String>,
     listen_port: Option<u16>,
     funnel_port: Option<u16>,
+    notifications: Option<bool>,
 }
 
 impl Config {
@@ -53,6 +56,7 @@ impl Config {
             tenant_id: parse_tenant_id(tenant_id)?,
             listen_port: DEFAULT_LISTEN_PORT,
             funnel_port: DEFAULT_FUNNEL_PORT,
+            notifications: true,
         };
         config.check()?;
         Ok(config)
@@ -103,6 +107,7 @@ impl Config {
             tenant_id: parse_tenant_id(&tenant_id)?,
             listen_port: file.listen_port.unwrap_or(DEFAULT_LISTEN_PORT),
             funnel_port: file.funnel_port.unwrap_or(DEFAULT_FUNNEL_PORT),
+            notifications: file.notifications.unwrap_or(true),
         };
         config.check()?;
         Ok(Some(config))
@@ -126,8 +131,11 @@ impl Config {
              # Webhook listener for Graph change notifications, and the public\n\
              # Tailscale Funnel port that forwards to it (443, 8443 or 10000).\n\
              listen_port = {}\n\
-             funnel_port = {}\n",
-            self.client_id, self.tenant_id, self.listen_port, self.funnel_port
+             funnel_port = {}\n\
+             \n\
+             # Desktop notifications for new messages in chats you're not looking at.\n\
+             notifications = {}\n",
+            self.client_id, self.tenant_id, self.listen_port, self.funnel_port, self.notifications
         )
     }
 

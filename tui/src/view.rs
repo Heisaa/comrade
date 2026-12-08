@@ -2,10 +2,12 @@
 //! the right, status bar at the bottom. State and keys live here; drawing
 //! is in `draw`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::Arc;
 
 use comrade_core::api::{Api, ApiOptions, ChatMessages, Command, Event, Message, SyncStatus};
+use comrade_core::notify::DesktopNotifier;
 use comrade_core::paths::Paths;
 use comrade_core::push::{PushOptions, PushStatus, Tailscale};
 use comrade_core::store::{self, ChatSummary, Store};
@@ -48,6 +50,9 @@ pub struct Ui {
     pub page_height: usize,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Vec<String>>,
+    notifier: Option<Arc<DesktopNotifier>>,
+    /// Chats with a desktop notification showing.
+    notified: HashSet<String>,
     last_local_id: u64,
     quit: bool,
 }
@@ -100,6 +105,11 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
         funnel_port: app.config.funnel_port,
         tailscale: Tailscale::default(),
     };
+    let notifier = if app.config.notifications {
+        DesktopNotifier::connect().await.map(Arc::new)
+    } else {
+        None
+    };
     let (api, mut events) = Api::start(
         app.graph.clone(),
         store,
@@ -121,7 +131,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
-    let result = event_loop(&mut terminal, &api, &mut events).await;
+    let result = event_loop(&mut terminal, &api, &mut events, notifier).await;
     if enhanced {
         let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
     }
@@ -152,8 +162,10 @@ async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     api: &Api,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    notifier: Option<Arc<DesktopNotifier>>,
 ) -> Result<()> {
     let mut ui = Ui::new();
+    ui.notifier = notifier;
     let mut input = EventStream::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -209,6 +221,8 @@ impl Ui {
             window_focused: true,
             page_height: 20,
             drafts: HashMap::new(),
+            notifier: None,
+            notified: HashSet::new(),
             last_local_id: 0,
             quit: false,
         }
@@ -268,6 +282,16 @@ impl Ui {
                     self.error = Some(format!(
                         "Couldn't send: {error}. The message is back in its compose box."
                     ));
+                }
+            }
+            Event::Notify(notification) => {
+                if self.looking_at() == Some(notification.chat_id.as_str()) {
+                    return;
+                }
+                if let Some(notifier) = &self.notifier {
+                    self.notified.insert(notification.chat_id.clone());
+                    let notifier = notifier.clone();
+                    tokio::spawn(async move { notifier.show(&notification).await });
                 }
             }
             Event::Push(status) => self.push = Some(status),
@@ -470,11 +494,25 @@ impl Ui {
         }
     }
 
-    /// Mark the open chat read in Teams once you're looking at its newest
-    /// messages.
-    fn mark_read_if_looking(&mut self, api: &Api) {
+    /// The chat on screen while you're in its pane and the window has
+    /// focus.
+    fn looking_at(&self) -> Option<&str> {
         if self.focus == Focus::Chats || !self.window_focused {
+            return None;
+        }
+        self.open.as_ref().map(|o| o.id.as_str())
+    }
+
+    /// Mark the open chat read in Teams once you're looking at its newest
+    /// messages, and close its desktop notification.
+    fn mark_read_if_looking(&mut self, api: &Api) {
+        let Some(id) = self.looking_at().map(str::to_owned) else {
             return;
+        };
+        if self.notified.remove(&id)
+            && let Some(notifier) = self.notifier.clone()
+        {
+            tokio::spawn(async move { notifier.close(&id).await });
         }
         let Some(open) = &mut self.open else { return };
         let unread = self

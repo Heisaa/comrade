@@ -3,8 +3,8 @@
 A small Microsoft Teams chat client in Rust, built on the official Microsoft
 Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
-Status: sign-in, Graph client and cache (M1), the chat view (M2), live updates
-and replying (most of M3). Desktop notifications come next.
+Status: sign-in, Graph client and cache (M1), the chat view (M2), and live
+updates, replying and desktop notifications (M3).
 
 ## Try it
 
@@ -83,7 +83,9 @@ while comrade runs. One-time Tailscale setup:
 3. In the admin console, disable key expiry for this machine.
 
 Then run `comrade`: the status bar shows `● live` once notifications
-arrive. The first time, Tailscale may ask you to approve Funnel for this
+arrive. New messages from others also show as desktop notifications, unless
+you're looking at that chat; `notifications = false` in the config turns them
+off. The first time, Tailscale may ask you to approve Funnel for this
 machine; comrade shows the link. New messages appear within seconds; your
 "chat with yourself" is the exception, as Graph sends no notifications for
 it. Quitting deletes the subscription and turns Funnel off.

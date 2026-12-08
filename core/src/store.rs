@@ -422,6 +422,25 @@ pub fn chats(conn: &Connection) -> Result<Vec<ChatRow>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// One cached chat.
+pub fn chat(conn: &Connection, chat_id: &str) -> Result<Option<ChatRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, chat_type, topic, last_message_at, last_read_at FROM chats WHERE id = ?1",
+            [chat_id],
+            |r| {
+                Ok(ChatRow {
+                    id: r.get(0)?,
+                    chat_type: ChatType::from_db(&r.get::<_, String>(1)?),
+                    topic: r.get(2)?,
+                    last_message_at: r.get(3)?,
+                    last_read_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// What to call a chat: its topic, or the other members' names.
 pub fn chat_title(conn: &Connection, chat_id: &str, my_user_id: Option<&str>) -> Result<String> {
     let topic: Option<String> = conn
