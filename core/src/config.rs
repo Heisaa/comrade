@@ -4,6 +4,7 @@
 //! comrade asks for the IDs the first time it runs and writes the file, so
 //! nobody has to type them as command-line options.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -33,6 +34,45 @@ pub struct Config {
     pub funnel_port: u16,
     /// Desktop notifications for new messages.
     pub notifications: bool,
+    /// `[keys]`: your changes to the default key bindings.
+    pub keys: KeyBindings,
+}
+
+/// `[keys]`: keys by action, as written in the file (`"ctrl+r"`, `"G"`,
+/// `"enter"`). The frontend knows the actions and reads the keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct KeyBindings {
+    /// The chat list and the messages, plus the actions that work
+    /// anywhere (quit, refresh, redraw).
+    #[serde(flatten)]
+    pub main: BTreeMap<String, KeyList>,
+    /// `[keys.compose]`
+    #[serde(default)]
+    pub compose: BTreeMap<String, KeyList>,
+    /// `[keys.search]`
+    #[serde(default)]
+    pub search: BTreeMap<String, KeyList>,
+}
+
+/// One key (`"q"`) or several (`["q", "ctrl+c"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "OneOrMore")]
+pub struct KeyList(pub Vec<String>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMore {
+    One(String),
+    More(Vec<String>),
+}
+
+impl From<OneOrMore> for KeyList {
+    fn from(keys: OneOrMore) -> Self {
+        match keys {
+            OneOrMore::One(key) => Self(vec![key]),
+            OneOrMore::More(keys) => Self(keys),
+        }
+    }
 }
 
 /// The file as written; every key optional so the IDs can come from the
@@ -45,6 +85,8 @@ struct FileConfig {
     listen_port: Option<u16>,
     funnel_port: Option<u16>,
     notifications: Option<bool>,
+    #[serde(default)]
+    keys: KeyBindings,
 }
 
 impl Config {
@@ -57,6 +99,7 @@ impl Config {
             listen_port: DEFAULT_LISTEN_PORT,
             funnel_port: DEFAULT_FUNNEL_PORT,
             notifications: true,
+            keys: KeyBindings::default(),
         };
         config.check()?;
         Ok(config)
@@ -108,6 +151,7 @@ impl Config {
             listen_port: file.listen_port.unwrap_or(DEFAULT_LISTEN_PORT),
             funnel_port: file.funnel_port.unwrap_or(DEFAULT_FUNNEL_PORT),
             notifications: file.notifications.unwrap_or(true),
+            keys: file.keys,
         };
         config.check()?;
         Ok(Some(config))
@@ -139,10 +183,17 @@ impl Config {
         )
     }
 
-    /// Write the config file, readable only by you, replacing any old one.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Write the IDs to the config file, readable only by you. An existing
+    /// file keeps everything else it says (ports, keys, comments); a new
+    /// one gets every setting, with comments.
+    pub fn save_ids(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        let text = match std::fs::read_to_string(path) {
+            Ok(old) => with_ids(&old, &self.client_id, &self.tenant_id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.to_toml(),
+            Err(e) => return Err(e.into()),
+        };
         let tmp = path.with_extension("toml.tmp");
         let _ = std::fs::remove_file(&tmp);
         let mut file = std::fs::OpenOptions::new()
@@ -150,7 +201,7 @@ impl Config {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        file.write_all(self.to_toml().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -173,6 +224,42 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// `text` with its `client_id` and `tenant_id` lines replaced, or added at
+/// the top. Only lines before the first `[table]` count: the IDs are
+/// top-level keys.
+fn with_ids(text: &str, client_id: &str, tenant_id: &str) -> String {
+    let is = |line: &str, key: &str| {
+        line.trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let (mut client_done, mut tenant_done, mut top_level) = (false, false, true);
+    for line in text.lines() {
+        top_level &= !line.trim_start().starts_with('[');
+        if top_level && is(line, "client_id") {
+            lines.push(format!("client_id = \"{client_id}\""));
+            client_done = true;
+        } else if top_level && is(line, "tenant_id") {
+            lines.push(format!("tenant_id = \"{tenant_id}\""));
+            tenant_done = true;
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    let mut missing = Vec::new();
+    if !client_done {
+        missing.push(format!("client_id = \"{client_id}\""));
+    }
+    if !tenant_done {
+        missing.push(format!("tenant_id = \"{tenant_id}\""));
+    }
+    missing.extend(lines);
+    let mut out = missing.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Check an Application (client) ID as typed or pasted.
@@ -342,20 +429,70 @@ mod tests {
     }
 
     #[test]
-    fn save_replaces_and_is_private() {
+    fn saving_ids_keeps_the_rest_and_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        Config::new(CLIENT, TENANT).unwrap().save(&path).unwrap();
+        Config::new(CLIENT, TENANT)
+            .unwrap()
+            .save_ids(&path)
+            .unwrap();
+        // Your own settings, and a comment.
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("funnel_port = 443", "funnel_port = 8443 # 443 is taken")
+            + "\n[keys]\nquit = \"x\"\n";
+        std::fs::write(&path, text).unwrap();
+
         Config::new(CLIENT, "contoso.com")
             .unwrap()
-            .save(&path)
+            .save_ids(&path)
             .unwrap();
-        let loaded = Config::resolve(Some(&std::fs::read_to_string(&path).unwrap()), no_env)
-            .unwrap()
-            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("funnel_port = 8443 # 443 is taken"), "{text}");
+        let loaded = file(&text).unwrap().unwrap();
         assert_eq!(loaded.tenant_id, "contoso.com");
+        assert_eq!(loaded.funnel_port, 8443);
+        assert_eq!(loaded.keys.main["quit"], KeyList(vec!["x".into()]));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn ids_are_added_to_a_file_without_them() {
+        let text = with_ids(
+            "listen_port = 9000\n\n[keys]\nclient_id = \"x\"\n",
+            CLIENT,
+            TENANT,
+        );
+        assert!(
+            text.starts_with(&format!(
+                "client_id = \"{CLIENT}\"\ntenant_id = \"{TENANT}\"\n"
+            )),
+            "{text}"
+        );
+        // Under [keys] it's a key binding, not the ID.
+        assert!(text.contains("[keys]\nclient_id = \"x\""), "{text}");
+        let c = file(&with_ids("listen_port = 9000\n", CLIENT, TENANT))
+            .unwrap()
+            .unwrap();
+        assert_eq!((c.client_id.as_str(), c.listen_port), (CLIENT, 9000));
+    }
+
+    #[test]
+    fn key_bindings() {
+        let ids = format!("client_id = \"{CLIENT}\"\ntenant_id = \"{TENANT}\"\n");
+        let c = file(&format!(
+            "{ids}[keys]\nquit = \"x\"\nup = [\"w\", \"up\"]\n\n[keys.compose]\nsend = [\"ctrl+enter\"]\n\n[keys.search]\nclose = []\n"
+        ))
+        .unwrap()
+        .unwrap();
+        let list = |keys: &[&str]| KeyList(keys.iter().map(|k| k.to_string()).collect());
+        assert_eq!(c.keys.main["quit"], list(&["x"]));
+        assert_eq!(c.keys.main["up"], list(&["w", "up"]));
+        assert_eq!(c.keys.main.len(), 2);
+        assert_eq!(c.keys.compose["send"], list(&["ctrl+enter"]));
+        assert_eq!(c.keys.search["close"], list(&[]));
+        assert!(file(&format!("{ids}[keys]\nquit = 5\n")).is_err());
     }
 }

@@ -2,6 +2,7 @@
 //! the commands set it up, sign in and test things.
 
 mod draw;
+mod keys;
 mod view;
 mod watch;
 
@@ -213,12 +214,13 @@ fn setup(paths: &Paths, intro: &str) -> Result<Config> {
         println!("{intro}");
     }
     let config = prompt_for_config(&mut std::io::stdin().lock(), &mut std::io::stdout())?;
-    config.save(&path)?;
+    config.save_ids(&path)?;
     println!(
         "\nSaved to {}. Edit that file or run `comrade init` to change it.",
         path.display()
     );
-    Ok(config)
+    // With whatever else the file says.
+    Ok(Config::load(&path)?.unwrap_or(config))
 }
 
 fn prompt_for_config(input: &mut impl BufRead, out: &mut impl Write) -> Result<Config> {

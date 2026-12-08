@@ -14,6 +14,7 @@ use time::{Date, OffsetDateTime};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::LOCAL_OFFSET;
+use crate::keys::{Action, Context, Keymap};
 use crate::view::{Focus, Ui};
 
 /// Message bodies start after "HH:MM  ".
@@ -420,9 +421,12 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
                 .collect()
         })
         .unwrap_or_default();
+    let pick = match ui.keys.first(Context::Panes, Action::Open) {
+        Some(key) => format!("Pick a chat and press {}.", key.label(true)),
+        None => "Pick a chat.".to_owned(),
+    };
     let Some(open) = &mut ui.open else {
-        let hint =
-            Paragraph::new("Pick a chat and press Enter.".dim()).alignment(Alignment::Center);
+        let hint = Paragraph::new(pick.dim()).alignment(Alignment::Center);
         let [_, middle, _] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
@@ -518,14 +522,32 @@ fn compose_height(ui: &Ui, width: u16) -> u16 {
 
 fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     let focused = ui.focus == Focus::Compose;
+    let keys = &ui.keys;
     let (rule, title) = if focused {
-        (
-            Style::new().fg(ACCENT),
-            " ⏎ send · Alt+⏎ new line · Esc chats ".dim(),
-        )
+        let title = hints(
+            &[
+                (keys.first(Context::Compose, Action::Send), "send"),
+                (keys.first(Context::Compose, Action::Newline), "new line"),
+                (keys.first(Context::Compose, Action::ComposeBack), "chats"),
+            ],
+            " · ",
+        );
+        (Style::new().fg(ACCENT), title)
     } else {
-        (Style::new().dim(), " i or Tab to write ".dim())
+        let write: Vec<String> = keys
+            .keys(Context::Panes, Action::Write)
+            .iter()
+            .take(2)
+            .map(ToString::to_string)
+            .collect();
+        let title = if write.is_empty() {
+            String::new()
+        } else {
+            format!(" {} to write ", write.join(" or "))
+        };
+        (Style::new().dim(), title)
     };
+    let title = title.dim();
     ui.compose.set_block(
         Block::new()
             .borders(Borders::TOP)
@@ -812,12 +834,7 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
         None => {}
     }
 
-    let hints = match ui.focus {
-        Focus::Chats => "↑↓ move  ⏎ open  u unread  / search  q quit ",
-        Focus::Messages => "↑↓ PgUp PgDn scroll  i write  u unread  Esc chats ",
-        Focus::Compose => "PgUp PgDn scroll  Tab messages  Ctrl+C quit ",
-        Focus::Search => "↑↓ move  ⏎ show  Esc close ",
-    };
+    let hints = status_hints(&ui.keys, ui.focus);
     let hints_width = u16::try_from(hints.width()).unwrap_or(u16::MAX);
     let left_width: usize = left.iter().map(|s| s.content.width()).sum();
     if usize::from(area.width) >= left_width + usize::from(hints_width) + 2 {
@@ -827,6 +844,75 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
         frame.render_widget(Paragraph::new(hints.dim()), r);
     } else {
         frame.render_widget(Paragraph::new(Line::from(left)), area);
+    }
+}
+
+/// What the keys do where you are, from your bindings: "↑↓ move  ⏎ open…".
+fn status_hints(keys: &Keymap, focus: Focus) -> String {
+    let first = |context, action| keys.first(context, action).map(|k| k.to_string());
+    let (panes, compose, search) = (Context::Panes, Context::Compose, Context::Search);
+    let scroll = || {
+        let parts: Vec<String> = [
+            keys.pair(panes, Action::Up, Action::Down),
+            first(panes, Action::PageUp),
+            first(panes, Action::PageDown),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    };
+    let list: Vec<(Option<String>, &str)> = match focus {
+        Focus::Chats => vec![
+            (keys.pair(panes, Action::Up, Action::Down), "move"),
+            (first(panes, Action::Open), "open"),
+            (first(panes, Action::MarkUnread), "unread"),
+            (first(panes, Action::Search), "search"),
+            (first(panes, Action::Quit), "quit"),
+        ],
+        Focus::Messages => vec![
+            (scroll(), "scroll"),
+            (first(panes, Action::Write), "write"),
+            (first(panes, Action::MarkUnread), "unread"),
+            (first(panes, Action::Back), "chats"),
+        ],
+        Focus::Compose => vec![
+            (
+                keys.pair(compose, Action::ScrollUp, Action::ScrollDown),
+                "scroll",
+            ),
+            (first(compose, Action::ComposeToMessages), "messages"),
+            (
+                keys.first_while_typing(Action::Quit).map(|k| k.to_string()),
+                "quit",
+            ),
+        ],
+        Focus::Search => vec![
+            (
+                keys.pair(search, Action::ResultUp, Action::ResultDown),
+                "move",
+            ),
+            (first(search, Action::Show), "show"),
+            (first(search, Action::CloseSearch), "close"),
+        ],
+    };
+    let parts: Vec<String> = list
+        .into_iter()
+        .filter_map(|(key, what)| key.map(|k| format!("{k} {what}")))
+        .collect();
+    format!("{} ", parts.join("  "))
+}
+
+/// " ⏎ send · Alt+⏎ new line " from keys that may be unbound.
+fn hints(list: &[(Option<crate::keys::Key>, &str)], separator: &str) -> String {
+    let parts: Vec<String> = list
+        .iter()
+        .filter_map(|(key, what)| key.map(|k| format!("{k} {what}")))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", parts.join(separator))
     }
 }
 
@@ -1332,6 +1418,31 @@ mod tests {
             plain(wrap_spans(vec![("abcdefghij".into(), bold)], 4, 2)),
             ["abcd", "efg…"]
         );
+    }
+
+    #[test]
+    fn hints_follow_your_keys() {
+        use comrade_core::config::{KeyBindings, KeyList};
+        let keys = Keymap::default();
+        assert_eq!(
+            status_hints(&keys, Focus::Chats),
+            "↑↓ move  ⏎ open  u unread  / search  q quit "
+        );
+        assert_eq!(
+            status_hints(&keys, Focus::Compose),
+            "PgUp/PgDn scroll  Tab messages  Ctrl+C quit "
+        );
+        let mut bindings = KeyBindings::default();
+        let list = |keys: &[&str]| KeyList(keys.iter().map(|k| k.to_string()).collect());
+        bindings.main.insert("quit".into(), list(&["x", "ctrl+q"]));
+        bindings.main.insert("up".into(), list(&["w"]));
+        bindings.main.insert("find".into(), list(&[]));
+        let keys = Keymap::new(&bindings).unwrap();
+        assert_eq!(
+            status_hints(&keys, Focus::Chats),
+            "w/↓ move  ⏎ open  u unread  x quit "
+        );
+        assert!(status_hints(&keys, Focus::Compose).ends_with("Ctrl+Q quit "));
     }
 
     #[test]

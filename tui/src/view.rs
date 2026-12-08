@@ -27,6 +27,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::App;
 use crate::draw::{self, Rendered};
+use crate::keys::{Action, Context, Keymap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -53,6 +54,7 @@ pub struct Ui {
     pub window_focused: bool,
     /// Rows the message pane showed last time, for paging.
     pub page_height: usize,
+    pub keys: Keymap,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Vec<String>>,
     notifier: Option<Arc<DesktopNotifier>>,
@@ -60,6 +62,8 @@ pub struct Ui {
     notified: HashSet<String>,
     last_local_id: u64,
     quit: bool,
+    /// Clear and redraw the whole screen.
+    redraw: bool,
 }
 
 pub struct OpenChat {
@@ -115,6 +119,8 @@ impl OpenChat {
 }
 
 pub async fn run(app: App, paths: &Paths) -> Result<()> {
+    let keys = Keymap::new(&app.config.keys)
+        .map_err(|e| Error::Config(format!("{}: {e}", paths.config_file().display())))?;
     let store = Store::open(&paths.database())?;
     let me = my_user_id(&app, &store).await?;
     let push = PushOptions {
@@ -152,7 +158,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     // Save the window title, to put it back on exit (xterm's title stack;
     // terminals without one ignore this).
     let _ = write!(stdout, "{SAVE_TITLE}").and_then(|()| stdout.flush());
-    let result = event_loop(&mut terminal, &api, &mut events, notifier).await;
+    let result = event_loop(&mut terminal, &api, &mut events, notifier, keys).await;
     let _ = write!(stdout, "{RESTORE_TITLE}").and_then(|()| stdout.flush());
     if enhanced {
         let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
@@ -189,9 +195,11 @@ async fn event_loop(
     api: &Api,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
     notifier: Option<Arc<DesktopNotifier>>,
+    keys: Keymap,
 ) -> Result<()> {
     let mut ui = Ui::new();
     ui.notifier = notifier;
+    ui.keys = keys;
     let mut input = EventStream::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -252,11 +260,13 @@ impl Ui {
             error: None,
             window_focused: true,
             page_height: 20,
+            keys: Keymap::default(),
             drafts: HashMap::new(),
             notifier: None,
             notified: HashSet::new(),
             last_local_id: 0,
             quit: false,
+            redraw: false,
         }
     }
 
@@ -346,7 +356,10 @@ impl Ui {
     ) -> Result<()> {
         match event {
             Input::Key(key) if key.kind != KeyEventKind::Release => {
-                self.on_key(key, api, terminal)?
+                self.on_key(key, api);
+                if std::mem::take(&mut self.redraw) {
+                    terminal.clear()?;
+                }
             }
             Input::Paste(text) if self.focus == Focus::Compose => {
                 self.compose
@@ -369,61 +382,71 @@ impl Ui {
         Ok(())
     }
 
-    fn on_key(
-        &mut self,
-        key: KeyEvent,
-        api: &Api,
-        terminal: &mut ratatui::DefaultTerminal,
-    ) -> Result<()> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    pub fn on_key(&mut self, key: KeyEvent, api: &Api) {
         // Any key dismisses the last error.
         self.error = None;
-        match key.code {
-            KeyCode::Char('c') if ctrl => self.quit = true,
-            KeyCode::Char('l') if ctrl => terminal.clear()?,
-            KeyCode::Char('r') if ctrl => api.send(Command::Refresh),
-            _ if self.focus == Focus::Compose => self.compose_key(key, api),
-            _ if self.focus == Focus::Search => self.search_key(key, ctrl, api),
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('/') => {
+        let context = match self.focus {
+            Focus::Compose => Context::Compose,
+            Focus::Search => Context::Search,
+            Focus::Chats | Focus::Messages => Context::Panes,
+        };
+        let Some(action) = self.keys.action(context, &key) else {
+            match self.focus {
+                Focus::Compose => {
+                    self.compose.input(key);
+                }
+                Focus::Search => self.search_typing(key, api),
+                Focus::Chats | Focus::Messages => {}
+            }
+            return;
+        };
+        match action {
+            Action::Quit => self.quit = true,
+            Action::Refresh => api.send(Command::Refresh),
+            Action::Redraw => self.redraw = true,
+            _ => match self.focus {
+                Focus::Chats => self.chat_list_action(action, api),
+                Focus::Messages => self.messages_action(action, api),
+                Focus::Compose => self.compose_action(action, api),
+                Focus::Search => self.search_action(action, api),
+            },
+        }
+    }
+
+    fn compose_action(&mut self, action: Action, api: &Api) {
+        match action {
+            Action::ComposeBack => self.focus = self.left_pane(),
+            Action::ComposeToMessages => self.focus = Focus::Messages,
+            Action::Newline => self.compose.insert_newline(),
+            Action::Send => self.send(api),
+            Action::ScrollUp => self.scroll(Action::PageUp, api),
+            Action::ScrollDown => self.scroll(Action::PageDown, api),
+            _ => {}
+        }
+    }
+
+    /// Actions that mean the same in the chat list and the messages.
+    fn pane_action(&mut self, action: Action, api: &Api) -> bool {
+        match action {
+            Action::Search => {
                 self.search.get_or_insert_default();
                 self.focus = Focus::Search;
             }
-            KeyCode::Char('r') => api.send(Command::Refresh),
-            KeyCode::Tab | KeyCode::BackTab => {
+            Action::Write => {
                 if self.open.is_some() {
                     self.focus = Focus::Compose;
                 }
                 self.mark_read_if_looking(api);
             }
-            _ => match self.focus {
-                Focus::Chats => self.chat_list_key(key, ctrl, api),
-                _ => self.messages_key(key, ctrl, api),
-            },
+            _ => return false,
         }
-        Ok(())
+        true
     }
 
-    fn compose_key(&mut self, key: KeyEvent, api: &Api) {
-        let newline = key
-            .modifiers
-            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Esc | KeyCode::BackTab => self.focus = self.left_pane(),
-            KeyCode::Tab => self.focus = Focus::Messages,
-            KeyCode::Enter if newline => self.compose.insert_newline(),
-            KeyCode::Enter => self.send(api),
-            KeyCode::PageUp | KeyCode::PageDown => {
-                self.messages_key(key, false, api);
-                self.focus = Focus::Compose;
-            }
-            _ => {
-                self.compose.input(key);
-            }
+    fn chat_list_action(&mut self, action: Action, api: &Api) {
+        if self.pane_action(action, api) {
+            return;
         }
-    }
-
-    fn chat_list_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
         let count = self.chats.len();
         if count == 0 {
             return;
@@ -431,20 +454,21 @@ impl Ui {
         let current = self.list.selected().unwrap_or(0);
         // Each chat takes two rows.
         let page = (self.page_height / 2).max(1);
-        let target = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => current + 1,
-            KeyCode::PageUp => current.saturating_sub(page),
-            KeyCode::Char('u') if ctrl => current.saturating_sub(page),
-            KeyCode::PageDown => current + page,
-            KeyCode::Char('d') if ctrl => current + page,
-            KeyCode::Home | KeyCode::Char('g') => 0,
-            KeyCode::End | KeyCode::Char('G') => count - 1,
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+        let half = (page / 2).max(1);
+        let target = match action {
+            Action::Up => current.saturating_sub(1),
+            Action::Down => current + 1,
+            Action::PageUp => current.saturating_sub(page),
+            Action::HalfPageUp => current.saturating_sub(half),
+            Action::PageDown => current + page,
+            Action::HalfPageDown => current + half,
+            Action::Top => 0,
+            Action::Bottom => count - 1,
+            Action::Open => {
                 self.open_selected(api);
                 return;
             }
-            KeyCode::Char('u') => {
+            Action::MarkUnread => {
                 // Toggle, as in Teams' "Mark as read" / "Mark as unread".
                 if let Some(chat) = self.chats.get(current) {
                     let chat_id = chat.id.clone();
@@ -461,51 +485,49 @@ impl Ui {
         self.list.select(Some(target.min(count - 1)));
     }
 
-    fn messages_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
-        let page = self.page_height.saturating_sub(2).max(1);
-        let half = (self.page_height / 2).max(1);
-        match key.code {
-            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = self.left_pane();
-                return;
-            }
-            KeyCode::Enter | KeyCode::Char('i') if self.open.is_some() => {
-                self.focus = Focus::Compose;
-                return;
-            }
+    fn messages_action(&mut self, action: Action, api: &Api) {
+        if self.pane_action(action, api) {
+            return;
+        }
+        match action {
+            Action::Back => self.focus = self.left_pane(),
+            Action::Open if self.open.is_some() => self.focus = Focus::Compose,
             // Mark unread and step away, or looking at the chat would
             // mark it read again.
-            KeyCode::Char('u') if !ctrl => {
+            Action::MarkUnread => {
                 if let Some(open) = &self.open {
                     api.send(Command::MarkUnread {
                         chat_id: open.id.clone(),
                     });
                     self.focus = self.left_pane();
                 }
-                return;
             }
-            _ => {}
+            _ => self.scroll(action, api),
         }
+    }
+
+    /// Scroll the open chat's messages.
+    fn scroll(&mut self, action: Action, api: &Api) {
+        let page = self.page_height.saturating_sub(2).max(1);
+        let half = (self.page_height / 2).max(1);
         let Some(open) = &mut self.open else { return };
         let up = matches!(
-            key.code,
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp | KeyCode::Home | KeyCode::Char('g')
-        ) || (ctrl && matches!(key.code, KeyCode::Char('b' | 'u')));
+            action,
+            Action::Up | Action::PageUp | Action::HalfPageUp | Action::Top
+        );
         if up && !open.loading_older {
             // Scrolling up again retries a failed "load older".
             open.older_requested = false;
         }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => open.scroll += 1,
-            KeyCode::Down | KeyCode::Char('j') => open.scroll = open.scroll.saturating_sub(1),
-            KeyCode::PageUp => open.scroll += page,
-            KeyCode::Char('b') if ctrl => open.scroll += page,
-            KeyCode::Char('u') if ctrl => open.scroll += half,
-            KeyCode::PageDown => open.scroll = open.scroll.saturating_sub(page),
-            KeyCode::Char('f') if ctrl => open.scroll = open.scroll.saturating_sub(page),
-            KeyCode::Char('d') if ctrl => open.scroll = open.scroll.saturating_sub(half),
-            KeyCode::Home | KeyCode::Char('g') => open.scroll = usize::MAX,
-            KeyCode::End | KeyCode::Char('G') => open.scroll = 0,
+        match action {
+            Action::Up => open.scroll += 1,
+            Action::Down => open.scroll = open.scroll.saturating_sub(1),
+            Action::PageUp => open.scroll += page,
+            Action::HalfPageUp => open.scroll += half,
+            Action::PageDown => open.scroll = open.scroll.saturating_sub(page),
+            Action::HalfPageDown => open.scroll = open.scroll.saturating_sub(half),
+            Action::Top => open.scroll = usize::MAX,
+            Action::Bottom => open.scroll = 0,
             _ => return,
         }
         self.mark_read_if_looking(api);
@@ -570,18 +592,18 @@ impl Ui {
         }
     }
 
-    fn search_key(&mut self, key: KeyEvent, ctrl: bool, api: &Api) {
+    fn search_action(&mut self, action: Action, api: &Api) {
         let Some(search) = &mut self.search else {
             return;
         };
         let count = search.results.len();
         let current = search.list.selected().unwrap_or(0);
-        match key.code {
-            KeyCode::Esc => {
+        match action {
+            Action::CloseSearch => {
                 self.search = None;
                 self.focus = Focus::Chats;
             }
-            KeyCode::Enter => {
+            Action::Show => {
                 let Some(hit) = search.list.selected().and_then(|i| search.results.get(i)) else {
                     return;
                 };
@@ -589,32 +611,36 @@ impl Ui {
                 self.open_chat(chat_id, Some(message_id), api);
                 self.focus = Focus::Messages;
             }
-            KeyCode::Tab if self.open.is_some() => self.focus = Focus::Messages,
-            KeyCode::Up => search.list.select(Some(current.saturating_sub(1))),
-            KeyCode::Char('p') if ctrl => search.list.select(Some(current.saturating_sub(1))),
-            KeyCode::Down if count > 0 => search.list.select(Some((current + 1).min(count - 1))),
-            KeyCode::Char('n') if ctrl && count > 0 => {
+            Action::SearchToMessages if self.open.is_some() => self.focus = Focus::Messages,
+            Action::ResultUp => search.list.select(Some(current.saturating_sub(1))),
+            Action::ResultDown if count > 0 => {
                 search.list.select(Some((current + 1).min(count - 1)))
-            }
-            KeyCode::Backspace => {
-                search.query.pop();
-                self.search_changed(api);
-            }
-            KeyCode::Char('u') if ctrl => {
-                search.query.clear();
-                self.search_changed(api);
-            }
-            KeyCode::Char('w') if ctrl => {
-                let kept = search.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                search.query.truncate(kept);
-                self.search_changed(api);
-            }
-            KeyCode::Char(c) if !ctrl => {
-                search.query.push(c);
-                self.search_changed(api);
             }
             _ => {}
         }
+    }
+
+    /// Editing the query: letters, Backspace, Ctrl+U (clear) and Ctrl+W
+    /// (delete a word).
+    fn search_typing(&mut self, key: KeyEvent, api: &Api) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Backspace => {
+                search.query.pop();
+            }
+            KeyCode::Char('u') if ctrl => search.query.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let kept = search.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+                search.query.truncate(kept);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => search.query.push(c),
+            _ => return,
+        }
+        self.search_changed(api);
     }
 
     /// Search again for the new query; results come back as an event.
@@ -870,9 +896,9 @@ mod tests {
         ui.focus = Focus::Search;
         let key = |code| KeyEvent::from(code);
         for c in "build gx".chars() {
-            ui.search_key(key(KeyCode::Char(c)), false, &api);
+            ui.on_key(key(KeyCode::Char(c)), &api);
         }
-        ui.search_key(key(KeyCode::Backspace), false, &api);
+        ui.on_key(key(KeyCode::Backspace), &api);
         assert_eq!(ui.search.as_ref().unwrap().query, "build g");
 
         let result = |chat: &str, id: &str| SearchResult {
@@ -897,8 +923,8 @@ mod tests {
         ui.on_event(results("build g"), &api);
         assert_eq!(ui.search.as_ref().unwrap().list.selected(), Some(0));
 
-        ui.search_key(key(KeyCode::Down), false, &api);
-        ui.search_key(key(KeyCode::Enter), false, &api);
+        ui.on_key(key(KeyCode::Down), &api);
+        ui.on_key(key(KeyCode::Enter), &api);
         let shown = ui.open.as_ref().unwrap();
         assert_eq!(shown.id, "b");
         assert_eq!(shown.highlight.as_deref(), Some("m2"));
@@ -907,10 +933,10 @@ mod tests {
         assert_eq!(ui.list.selected(), Some(1), "the chat list follows");
 
         // Back to the results, then out of search.
-        ui.messages_key(key(KeyCode::Esc), false, &api);
+        ui.on_key(key(KeyCode::Esc), &api);
         assert_eq!(ui.focus, Focus::Search);
         assert_eq!(ui.search.as_ref().unwrap().list.selected(), Some(1));
-        ui.search_key(key(KeyCode::Esc), false, &api);
+        ui.on_key(key(KeyCode::Esc), &api);
         assert_eq!(ui.focus, Focus::Chats);
         assert!(ui.search.is_none());
         assert!(ui.open.is_some(), "the chat stays open");
@@ -931,13 +957,12 @@ mod tests {
         open(&mut ui, &api, 0);
         ui.focus = Focus::Messages;
         // Ctrl+U scrolls.
-        ui.messages_key(
+        ui.on_key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
-            true,
             &api,
         );
         assert_eq!(ui.focus, Focus::Messages);
-        ui.messages_key(KeyEvent::from(KeyCode::Char('u')), false, &api);
+        ui.on_key(KeyEvent::from(KeyCode::Char('u')), &api);
         assert_eq!(ui.focus, Focus::Chats);
         assert!(ui.looking_at().is_none(), "so it isn't marked read again");
     }
@@ -950,14 +975,56 @@ mod tests {
         ui.chats = vec![chat("a")];
         open(&mut ui, &api, 0);
         for c in "quit".chars() {
-            ui.compose_key(KeyEvent::from(KeyCode::Char(c)), &api);
+            ui.on_key(KeyEvent::from(KeyCode::Char(c)), &api);
         }
         assert!(!ui.quit);
         assert_eq!(ui.compose.lines(), ["quit"]);
-        ui.compose_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &api);
-        ui.compose_key(KeyEvent::from(KeyCode::Char('!')), &api);
+        ui.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Char('!')), &api);
         assert_eq!(ui.compose.lines(), ["quit", "!"]);
-        ui.compose_key(KeyEvent::from(KeyCode::Esc), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Esc), &api);
         assert_eq!(ui.focus, Focus::Chats);
+        ui.on_key(KeyEvent::from(KeyCode::Char('q')), &api);
+        assert!(ui.quit, "q quits from the chat list");
+    }
+
+    #[tokio::test]
+    async fn rebound_keys() {
+        use comrade_core::config::{KeyBindings, KeyList};
+        let dir = tempfile::tempdir().unwrap();
+        let api = offline_api(&dir);
+        let list = |keys: &[&str]| KeyList(keys.iter().map(|k| k.to_string()).collect());
+        let mut bindings = KeyBindings::default();
+        bindings.main.insert("quit".into(), list(&["ctrl+q"]));
+        bindings
+            .compose
+            .insert("send".into(), list(&["ctrl+enter"]));
+        bindings.compose.insert("newline".into(), list(&["enter"]));
+        let mut ui = Ui::new();
+        ui.keys = Keymap::new(&bindings).unwrap();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+
+        for c in "hi".chars() {
+            ui.on_key(KeyEvent::from(KeyCode::Char(c)), &api);
+        }
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Char('x')), &api);
+        assert_eq!(ui.compose.lines(), ["hi", "x"], "Enter is a new line now");
+        ui.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL), &api);
+        assert_eq!(ui.pending.len(), 1, "Ctrl+Enter sends");
+        assert_eq!(ui.pending[0].text, "hi\nx");
+
+        // Ctrl+C no longer quits; Ctrl+Q does, even while typing.
+        ui.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &api,
+        );
+        assert!(!ui.quit);
+        ui.on_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &api,
+        );
+        assert!(ui.quit);
     }
 }

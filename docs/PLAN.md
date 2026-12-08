@@ -363,7 +363,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Full-text search over cached messages (FTS5): `/` opens a search pane in place of the chat list, results come newest first with the matches highlighted, and Enter shows the hit in its chat with five messages of context above it
 - [x] Highlight @mentions of you; unread count in the window title. Mentions of you (or `@everyone`) are drawn highlighted, unread ones put `@` in the chat list and "mentioned you" in the desktop notification, and the terminal title reads "(3) comrade" while three chats have unread messages
 - [x] Mark unread, synced through `markChatUnreadForUser`: `u` in the chat list toggles read and unread; in the messages it marks the chat unread and goes back to the list. The newest message from someone else becomes unread, as in the official clients
-- [ ] Keybindings in the config file
+- [x] Keybindings in the config file: `[keys]`, `[keys.compose]` and `[keys.search]` map actions to keys, replacing the defaults; the hints follow them, and mistakes stop comrade with a message before the TUI starts. `comrade init` now changes only the IDs in an existing config file, keeping your other settings
 - [ ] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README
 
 **M5 GPUI frontend**

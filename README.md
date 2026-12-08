@@ -50,18 +50,23 @@ updates, replying and desktop notifications (M3), and search and mentions
    | Key | Chat list | Messages | Compose box |
    | --- | --- | --- | --- |
    | ↑ ↓ / j k | Move | Scroll a line | Move the cursor |
-   | PgUp PgDn | Move a page | Scroll a page; older messages load at the top | Scroll the messages |
-   | Ctrl+U Ctrl+D | Move a page | Scroll half a page | |
+   | PgUp PgDn / Ctrl+B Ctrl+F | Move a page | Scroll a page; older messages load at the top | Scroll the messages (PgUp PgDn) |
+   | Ctrl+U Ctrl+D | Move half a page | Scroll half a page | |
    | g G / Home End | First, last chat | Oldest loaded, newest | |
-   | Enter | Open the chat | Write | Send |
+   | Enter / → / l | Open the chat | Write | Send |
    | Alt+Enter | | | New line |
-   | i | | Write | |
+   | i | Write | Write | |
    | u | Mark read or unread | Mark unread, back to the list | |
    | / | Search | Search | |
    | Tab | Write | Write | Scroll with j/k |
-   | Esc | | Back to the chat list | Back to the chat list |
+   | Esc / ← / h | | Back to the chat list | Back to the chat list (Esc) |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
    | q, Ctrl+C | Quit | Quit | Ctrl+C only |
+   | Ctrl+L | Redraw the screen | Same | Same |
+
+   These are the defaults; see [Keys](#keys) to change them. The compose box
+   also has the usual Emacs-style editing keys (Ctrl+A, Ctrl+E, Ctrl+W, Ctrl+K,
+   Alt+F, Alt+B; Ctrl+U undoes).
 
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
    messages, and `@` before the count means one of them mentions you (or
@@ -81,6 +86,56 @@ Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more).
 The refresh token is kept in the Secret Service keyring, or in
 `~/.local/state/comrade/refresh-token` (mode 0600) when no keyring is running.
+
+## Keys
+
+Every key in the table above can be changed in `~/.config/comrade/config.toml`.
+Name an action and give its keys; that replaces the action's default keys,
+and an empty list (`[]`) unbinds it. These are the defaults:
+
+```toml
+[keys]                  # the chat list and the messages
+quit = ["q", "ctrl+c"]
+refresh = ["r", "ctrl+r"]
+redraw = ["ctrl+l"]
+up = ["up", "k"]
+down = ["down", "j"]
+page_up = ["pageup", "ctrl+b"]
+page_down = ["pagedown", "ctrl+f"]
+half_page_up = ["ctrl+u"]
+half_page_down = ["ctrl+d"]
+top = ["home", "g"]
+bottom = ["end", "G"]
+open = ["enter", "right", "l"]       # open the chat; in the messages, write
+back = ["esc", "left", "h"]          # from the messages to the chat list
+write = ["i", "tab", "shift+tab"]
+mark_unread = ["u"]
+find = ["/"]                         # open the search
+
+[keys.compose]          # while writing
+send = ["enter"]
+newline = ["alt+enter", "shift+enter"]
+back = ["esc", "shift+tab"]
+messages = ["tab"]
+scroll_up = ["pageup"]
+scroll_down = ["pagedown"]
+
+[keys.search]           # while typing a search
+up = ["up", "ctrl+p"]
+down = ["down", "ctrl+n"]
+show = ["enter"]
+close = ["esc"]
+messages = ["tab"]
+```
+
+Keys are written like `"q"`, `"G"` (Shift is the capital), `"/"`, `"ctrl+r"`,
+`"alt+enter"`, `"shift+tab"`, `"space"`, `"pageup"`, `"f5"`. `quit`,
+`refresh` and `redraw` also work while you type, with their keys that have
+Ctrl or Alt; plain letters can't be bound in `[keys.compose]` or
+`[keys.search]`, since you need them for typing. Many terminals send
+Ctrl+Enter and Shift+Enter as plain Enter; kitty, foot, WezTerm and Ghostty
+tell them apart. comrade refuses to start with a key it doesn't know, an
+action that doesn't exist, or a key bound to two actions, and says which.
 
 ## Live updates
 
