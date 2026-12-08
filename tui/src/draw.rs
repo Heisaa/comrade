@@ -115,7 +115,7 @@ fn draw_chats(frame: &mut Frame, area: Rect, ui: &mut Ui) {
 }
 
 fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
-    let unread = c.unread > 0 || c.unread_more;
+    let unread = c.is_unread();
     let dot = if unread {
         Span::styled("●", Style::new().fg(ACCENT))
     } else {
@@ -153,11 +153,14 @@ fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
         ),
     ]);
 
-    let badge = match (c.unread, c.unread_more) {
+    let mut badge = match (c.unread, c.unread_more) {
         (0, _) => String::new(),
         (n, false) => n.to_string(),
         (n, true) => format!("{n}+"),
     };
+    if c.mentioned {
+        badge.insert_str(0, "@ ");
+    }
     let preview_width = width.saturating_sub(
         3 + if badge.is_empty() {
             0
@@ -647,7 +650,7 @@ pub fn render_messages(
                 Span::styled("Message deleted", Style::new().dim().italic()),
             ]));
         } else {
-            for runs in html::styled_lines(&row.body_html, body_width) {
+            for runs in html::styled_lines(&row.body_html, body_width, &m.mentions_you) {
                 let mut spans = vec![indent()];
                 spans.extend(
                     runs.into_iter()
@@ -729,7 +732,12 @@ fn run_style(s: &RunStyle) -> Style {
     if s.link.is_some() {
         style = style.fg(Color::Blue).add_modifier(Modifier::UNDERLINED);
     }
-    if s.mention {
+    if s.mention_of_you {
+        style = style
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD);
+    } else if s.mention {
         style = style.fg(ACCENT).add_modifier(Modifier::BOLD);
     }
     if s.image {
@@ -990,9 +998,11 @@ mod tests {
                 body_text: String::new(),
                 attachments: Vec::new(),
                 event_detail: None,
+                mentions: Vec::new(),
             },
             event_text: Some("Robin added Megan".into()),
             mine: false,
+            mentions_you: Vec::new(),
         }
     }
 
@@ -1069,6 +1079,7 @@ mod tests {
             last_message_at: Some(now - ago),
             unread,
             unread_more: more,
+            mentioned: false,
             preview: Some(preview.into()),
         };
         let mut ui = Ui::new();
@@ -1110,6 +1121,7 @@ mod tests {
                 40 * 86_400_000,
             ),
         ];
+        ui.chats[0].mentioned = true;
         ui.list.select(Some(0));
         ui.push = Some(PushStatus::Live {
             public_url: "https://x".into(),
@@ -1142,6 +1154,7 @@ mod tests {
             mine,
             message("4", Sender::System, now - 60_000, ""),
         ];
+        open.messages[1].mentions_you = vec![0];
         open.at_start = true;
         open.version = 1;
         ui.open = Some(open);
@@ -1167,6 +1180,7 @@ mod tests {
             "🙂",
             "release notes",
             "Start of the conversation",
+            "@ 2",
         ] {
             assert!(screen.contains(expected), "{expected:?} missing");
         }
@@ -1195,6 +1209,25 @@ mod tests {
         assert_eq!(lines[1], "12:00▎ Robin Kline");
         assert_eq!(lines[2], "     ▎ first");
         assert_eq!(lines[3], "       second");
+    }
+
+    #[test]
+    fn mentions_of_you_stand_out() {
+        let html = r#"<p><at id="0">Megan</at> and <at id="1">Kim</at></p>"#;
+        let mut m = message("1", robin(), 0, html);
+        m.mentions_you = vec![0];
+        let (lines, _) = render_messages(&[m], 60, None);
+        let body = &lines[2];
+        let style_of = |text: &str| {
+            body.spans
+                .iter()
+                .find(|s| s.content == text)
+                .unwrap_or_else(|| panic!("{text} in {body:?}"))
+                .style
+        };
+        assert_eq!(style_of("Megan").bg, Some(ACCENT));
+        assert_eq!(style_of("Kim").bg, None);
+        assert_eq!(style_of("Kim").fg, Some(ACCENT));
     }
 
     #[test]

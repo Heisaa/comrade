@@ -17,7 +17,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
-- Reactions, @mentions, replying to a specific message
+- Reactions, writing @mentions, replying to a specific message
 - Downloading attachments; uploading files
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
@@ -276,6 +276,7 @@ CREATE TABLE messages (
   body_text TEXT,                   -- for search, with [file: name] placeholders
   attachments TEXT,                 -- JSON: [{kind: file|card|quote|other, name, url}]
   event_detail TEXT,                -- JSON, system events only
+  mentions TEXT,                    -- JSON (v3): [{id, user_id, everyone}], who each <at id> mentions
   UNIQUE (chat_id, id)
 );
 CREATE INDEX messages_by_time ON messages (chat_id, created_at);
@@ -360,7 +361,7 @@ Live updates were built before M2, since the subscription was the last open ques
 **M4 Daily-driver polish**
 
 - [x] Full-text search over cached messages (FTS5): `/` opens a search pane in place of the chat list, results come newest first with the matches highlighted, and Enter shows the hit in its chat with five messages of context above it
-- [ ] Highlight @mentions of you; unread count in the window title
+- [x] Highlight @mentions of you; unread count in the window title. Mentions of you (or `@everyone`) are drawn highlighted, unread ones put `@` in the chat list and "mentioned you" in the desktop notification, and the terminal title reads "(3) comrade" while three chats have unread messages
 - [ ] Mark unread, synced through `markChatUnreadForUser`
 - [ ] Keybindings in the config file
 - [ ] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README

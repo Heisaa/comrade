@@ -80,8 +80,11 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- my user id, tenant id, .
 /// reactions).
 const SCHEMA_V2: &str = "ALTER TABLE messages ADD COLUMN edited_at INTEGER;";
 
+/// Who each `<at>` in a message mentions: a JSON array of [`MentionRow`].
+const SCHEMA_V3: &str = "ALTER TABLE messages ADD COLUMN mentions TEXT;";
+
 /// Schema migrations; `PRAGMA user_version` is the number applied.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -279,14 +282,64 @@ pub struct MessageRow {
     pub body_text: String,
     pub attachments: Vec<AttachmentRow>,
     pub event_detail: Option<String>,
+    /// Who the body's `<at>` tags mention.
+    pub mentions: Vec<MentionRow>,
+}
+
+/// One `<at id="…">` in a message body and who it mentions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionRow {
+    /// The `id` of the `<at>` tag.
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// The whole chat (`@everyone`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub everyone: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+impl MentionRow {
+    /// `None` for mentions of apps, which never mean you.
+    fn from_graph(m: &crate::graph::models::Mention) -> Option<Self> {
+        let who = m.mentioned.as_ref()?;
+        let user_id = who.user.as_ref().and_then(|u| u.id.clone());
+        let everyone = who.conversation.is_some();
+        (user_id.is_some() || everyone).then_some(Self {
+            id: m.id,
+            user_id,
+            everyone,
+        })
+    }
 }
 
 impl MessageRow {
+    /// The `<at>` tags that mention `user_id`, by themselves or as
+    /// `@everyone`.
+    pub fn mentions_of(&self, user_id: &str) -> Vec<i64> {
+        self.mentions
+            .iter()
+            .filter(|m| m.everyone || m.user_id.as_deref() == Some(user_id))
+            .map(|m| m.id)
+            .collect()
+    }
+
     pub fn from_graph(chat_id: &str, m: &ChatMessage) -> Result<Self> {
         let created_at = parse_ms(&m.created_date_time)?;
         let modified_at = parse_opt_ms(m.last_modified_date_time.as_deref())?.unwrap_or(created_at);
         let deleted_at = parse_opt_ms(m.deleted_date_time.as_deref())?;
         let edited_at = parse_opt_ms(m.last_edited_date_time.as_deref())?;
+        let mentions = if deleted_at.is_some() {
+            Vec::new()
+        } else {
+            m.mentions
+                .iter()
+                .filter_map(MentionRow::from_graph)
+                .collect()
+        };
         let (body_html, body_text, attachments) = if deleted_at.is_some() {
             (String::new(), String::new(), Vec::new())
         } else {
@@ -333,6 +386,7 @@ impl MessageRow {
                 .as_ref()
                 .filter(|v| !v.is_null())
                 .map(|v| v.to_string()),
+            mentions,
         })
     }
 
@@ -345,6 +399,7 @@ impl MessageRow {
             _ => Sender::System,
         };
         let attachments: Option<String> = r.get("attachments")?;
+        let mentions: Option<String> = r.get("mentions")?;
         Ok(Self {
             chat_id: r.get("chat_id")?,
             id: r.get("id")?,
@@ -361,6 +416,9 @@ impl MessageRow {
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             event_detail: r.get("event_detail")?,
+            mentions: mentions
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
         })
     }
 }
@@ -541,8 +599,9 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
         let mut upsert = tx.prepare_cached(
             "INSERT INTO messages (chat_id, id, message_type, from_kind, from_id, from_name,
                                    created_at, modified_at, deleted_at, reply_to_id,
-                                   body_html, body_text, attachments, event_detail, edited_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                                   body_html, body_text, attachments, event_detail, edited_at,
+                                   mentions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (chat_id, id) DO UPDATE SET
                message_type = excluded.message_type,
                from_kind = excluded.from_kind,
@@ -556,7 +615,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                body_text = excluded.body_text,
                attachments = excluded.attachments,
                event_detail = excluded.event_detail,
-               edited_at = excluded.edited_at
+               edited_at = excluded.edited_at,
+               mentions = excluded.mentions
              WHERE excluded.modified_at >= messages.modified_at",
         )?;
         let mut cursor = tx.prepare_cached(
@@ -568,6 +628,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
         for m in messages {
             let attachments = (!m.attachments.is_empty())
                 .then(|| serde_json::to_string(&m.attachments).expect("attachments serialize"));
+            let mentions = (!m.mentions.is_empty())
+                .then(|| serde_json::to_string(&m.mentions).expect("mentions serialize"));
             upsert.execute(params![
                 m.chat_id,
                 m.id,
@@ -584,6 +646,7 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                 attachments,
                 m.event_detail,
                 m.edited_at,
+                mentions,
             ])?;
             cursor.execute(params![m.chat_id, m.modified_at, m.created_at])?;
         }
@@ -705,8 +768,16 @@ pub struct ChatSummary {
     /// reach back to your read marker, or the newest message isn't
     /// fetched yet.
     pub unread_more: bool,
+    /// An unread message mentions you (or everyone).
+    pub mentioned: bool,
     /// "Robin: see you then", from the newest cached message.
     pub preview: Option<String>,
+}
+
+impl ChatSummary {
+    pub fn is_unread(&self) -> bool {
+        self.unread > 0 || self.unread_more
+    }
 }
 
 /// Every chat for the chat list, most recent first.
@@ -718,6 +789,13 @@ pub fn chat_summaries(conn: &Connection, my_user_id: Option<&str>) -> Result<Vec
            AND message_type = 'message' AND from_kind IS NOT NULL
            AND COALESCE(from_id, '') != ?3",
     )?;
+    let mut mentioned_stmt = conn.prepare_cached(
+        "SELECT EXISTS (
+           SELECT 1 FROM messages m, json_each(m.mentions) j
+           WHERE m.chat_id = ?1 AND m.created_at > ?2 AND m.deleted_at IS NULL
+             AND COALESCE(m.from_id, '') != ?3
+             AND (j.value ->> 'user_id' = ?3 OR j.value ->> 'everyone'))",
+    )?;
     let mut range_stmt = conn.prepare_cached(
         "SELECT MIN(created_at), MAX(created_at) FROM messages WHERE chat_id = ?1",
     )?;
@@ -728,14 +806,16 @@ pub fn chat_summaries(conn: &Connection, my_user_id: Option<&str>) -> Result<Vec
     for chat in chats(conn)? {
         let (oldest, newest): (Option<i64>, Option<i64>) =
             range_stmt.query_row([&chat.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let (unread, unread_more) = match (chat.last_read_at, chat.last_message_at) {
+        let (unread, unread_more, mentioned) = match (chat.last_read_at, chat.last_message_at) {
             (Some(read), Some(last)) if last > read => {
                 let count: u32 = unread_stmt.query_row(params![chat.id, read, me], |r| r.get(0))?;
                 let not_fetched = newest.is_none_or(|n| n < last);
                 let beyond_cache = oldest.is_some_and(|o| o > read) && count >= 50;
-                (count, not_fetched || beyond_cache)
+                let mentioned: bool =
+                    mentioned_stmt.query_row(params![chat.id, read, me], |r| r.get(0))?;
+                (count, not_fetched || beyond_cache, mentioned)
             }
-            _ => (0, false),
+            _ => (0, false, false),
         };
         let preview = newest_stmt
             .query_row([&chat.id], MessageRow::from_sql)
@@ -748,6 +828,7 @@ pub fn chat_summaries(conn: &Connection, my_user_id: Option<&str>) -> Result<Vec
             last_message_at: chat.last_message_at,
             unread,
             unread_more,
+            mentioned,
             preview,
         });
     }
@@ -888,6 +969,7 @@ mod tests {
             body_text: text.into(),
             attachments: Vec::new(),
             event_detail: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -1283,6 +1365,50 @@ mod tests {
         // The read marker never moves back.
         set_last_read(&c, "c", 100).unwrap();
         assert_eq!(chats(&c).unwrap()[0].last_read_at, Some(600));
+    }
+
+    #[test]
+    fn mentions_are_kept_and_flag_unread_chats() {
+        let mut c = conn();
+        let mut row = chat("c");
+        row.last_read_at = Some(150);
+        upsert_chat(&c, &row).unwrap();
+        let mention = |id, user: Option<&str>, everyone| MentionRow {
+            id,
+            user_id: user.map(Into::into),
+            everyone,
+        };
+        let mut read = msg("c", "1", 100, 100, "@Me, already read");
+        read.mentions = vec![mention(0, Some("me"), false)];
+        let mut other = msg("c", "2", 200, 200, "@Kim and @Me");
+        other.mentions = vec![
+            mention(0, Some("kim"), false),
+            mention(1, Some("me"), false),
+        ];
+        upsert_messages(&mut c, &[read, msg("c", "3", 300, 300, "plain")]).unwrap();
+
+        let s = &chat_summaries(&c, Some("me")).unwrap()[0];
+        assert!(!s.mentioned, "the mention was read");
+
+        upsert_messages(&mut c, std::slice::from_ref(&other)).unwrap();
+        let s = &chat_summaries(&c, Some("me")).unwrap()[0];
+        assert!(s.mentioned);
+        assert!(chat_summaries(&c, Some("kim")).unwrap()[0].mentioned);
+
+        let back = messages_from(&c, "c", 0).unwrap();
+        let back = back.iter().find(|m| m.id == "2").unwrap();
+        assert_eq!(back.mentions, other.mentions);
+        assert_eq!(back.mentions_of("me"), [1]);
+        assert_eq!(back.mentions_of("kim"), [0]);
+
+        // @everyone mentions you too.
+        let mut everyone = msg("c", "4", 400, 400, "@Everyone");
+        everyone.mentions = vec![mention(0, None, true)];
+        assert_eq!(everyone.mentions_of("me"), [0]);
+        set_last_read(&c, "c", 300).unwrap();
+        assert!(!chat_summaries(&c, Some("me")).unwrap()[0].mentioned);
+        upsert_messages(&mut c, &[everyone]).unwrap();
+        assert!(chat_summaries(&c, Some("me")).unwrap()[0].mentioned);
     }
 
     #[test]

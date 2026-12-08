@@ -149,7 +149,11 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
+    // Save the window title, to put it back on exit (xterm's title stack;
+    // terminals without one ignore this).
+    let _ = write!(stdout, "{SAVE_TITLE}").and_then(|()| stdout.flush());
     let result = event_loop(&mut terminal, &api, &mut events, notifier).await;
+    let _ = write!(stdout, "{RESTORE_TITLE}").and_then(|()| stdout.flush());
     if enhanced {
         let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
     }
@@ -162,6 +166,10 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     println!(" done.");
     result
 }
+
+/// Push and pop the window title (XTWINOPS 22 and 23).
+const SAVE_TITLE: &str = "\x1b[22;0t";
+const RESTORE_TITLE: &str = "\x1b[23;0t";
 
 /// Your user ID: from Graph, or from the cache when offline.
 async fn my_user_id(app: &App, store: &Store) -> Result<String> {
@@ -187,9 +195,14 @@ async fn event_loop(
     let mut input = EventStream::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
+    let mut title = String::new();
     loop {
         terminal.draw(|frame| draw::draw(frame, &mut ui))?;
         ui.after_draw(api);
+        if ui.window_title() != title {
+            title = ui.window_title();
+            let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(&title));
+        }
         tokio::select! {
             key = input.next() => match key {
                 Some(Ok(event)) => ui.on_input(event, api, terminal)?,
@@ -680,6 +693,14 @@ impl Ui {
         open.wants_older = false;
     }
 
+    /// "(3) comrade" while three chats have unread messages.
+    fn window_title(&self) -> String {
+        match self.chats.iter().filter(|c| c.is_unread()).count() {
+            0 => "comrade".to_owned(),
+            n => format!("({n}) comrade"),
+        }
+    }
+
     fn selected_id(&self) -> Option<String> {
         self.list
             .selected()
@@ -735,8 +756,19 @@ mod tests {
             last_message_at: None,
             unread: 0,
             unread_more: false,
+            mentioned: false,
             preview: None,
         }
+    }
+
+    #[test]
+    fn window_title_counts_unread_chats() {
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a"), chat("b"), chat("c")];
+        assert_eq!(ui.window_title(), "comrade");
+        ui.chats[0].unread = 4;
+        ui.chats[2].unread_more = true;
+        assert_eq!(ui.window_title(), "(2) comrade");
     }
 
     fn open(ui: &mut Ui, api: &Api, index: usize) {

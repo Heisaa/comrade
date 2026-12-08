@@ -242,9 +242,19 @@ pub struct Attachment {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mention {
+    /// The `id` of its `<at>` tag in the body.
     pub id: i64,
     pub mention_text: Option<String>,
-    pub mentioned: Option<IdentitySet>,
+    pub mentioned: Option<MentionedIdentitySet>,
+}
+
+/// Who a mention is of: a person, an app, or the whole chat (`@everyone`
+/// is a mention of the conversation).
+#[derive(Debug, Clone, Deserialize)]
+pub struct MentionedIdentitySet {
+    pub user: Option<Identity>,
+    pub application: Option<Identity>,
+    pub conversation: Option<Identity>,
 }
 
 /// `GET /chats/{id}/members`
@@ -322,6 +332,12 @@ mod tests {
         );
         assert!(m[0].body.as_ref().unwrap().is_html());
         assert_eq!(m[0].mentions.len(), 1);
+        let mentioned = m[0].mentions[0].mentioned.as_ref().unwrap();
+        assert_eq!(
+            mentioned.user.as_ref().unwrap().id.as_deref(),
+            Some("48d31887-5fad-4d73-a9f5-3c356e68a038")
+        );
+        assert!(mentioned.conversation.is_none());
 
         // System event: `from` is null.
         assert_eq!(m[1].message_type, "systemEventMessage");

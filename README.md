@@ -3,8 +3,9 @@
 A small Microsoft Teams chat client in Rust, built on the official Microsoft
 Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
-Status: sign-in, Graph client and cache (M1), the chat view (M2), and live
-updates, replying and desktop notifications (M3).
+Status: sign-in, Graph client and cache (M1), the chat view (M2), live
+updates, replying and desktop notifications (M3), and search and mentions
+(M4, in progress).
 
 ## Try it
 
@@ -62,8 +63,11 @@ updates, replying and desktop notifications (M3).
    | q, Ctrl+C | Quit | Quit | Ctrl+C only |
 
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
-   messages. Opening a chat marks it read in Teams too, as the official clients
-   do.
+   messages, and `@` before the count means one of them mentions you (or
+   everyone). Mentions of you are highlighted in the messages, and the
+   terminal's title shows how many chats have unread messages, as
+   "(3) comrade". Opening a chat marks it read in Teams too, as the official
+   clients do.
 
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
@@ -91,8 +95,8 @@ while comrade runs. One-time Tailscale setup:
 
 Then run `comrade`: the status bar shows `● live` once notifications
 arrive. New messages from others also show as desktop notifications, unless
-you're looking at that chat; `notifications = false` in the config turns them
-off. The first time, Tailscale may ask you to approve Funnel for this
+you're looking at that chat, and say so when someone mentions you;
+`notifications = false` in the config turns them off. The first time, Tailscale may ask you to approve Funnel for this
 machine; comrade shows the link. New messages appear within seconds; your
 "chat with yourself" is the exception, as Graph sends no notifications for
 it. Quitting deletes the subscription and turns Funnel off.

@@ -94,7 +94,8 @@ pub struct SearchResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
     pub chat_id: String,
-    /// "Robin Kline", or "Robin Kline · Release planning" in a group.
+    /// "Robin Kline", or "Robin Kline · Release planning" in a group;
+    /// "Robin Kline mentioned you" when one of the messages does.
     pub summary: String,
     /// The newest messages' text, plain.
     pub body: String,
@@ -118,6 +119,8 @@ pub struct Message {
     pub event_text: Option<String>,
     /// You sent it.
     pub mine: bool,
+    /// The body's `<at>` tags that mention you (or everyone).
+    pub mentions_you: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -789,12 +792,21 @@ fn notification(
     let Some(last) = from_others.last() else {
         return Ok(None);
     };
-    let sender = last.sender.name().unwrap_or("Someone");
+    // Name whoever mentioned you, if anyone did.
+    let mention = from_others
+        .iter()
+        .rev()
+        .find(|m| !m.mentions_of(me).is_empty());
+    let sender = mention.unwrap_or(last).sender.name().unwrap_or("Someone");
+    let who = match mention {
+        Some(_) => format!("{sender} mentioned you"),
+        None => sender.to_owned(),
+    };
     let group = store::chat(conn, chat_id)?.is_some_and(|c| c.chat_type != ChatType::OneOnOne);
     let summary = if group {
-        format!("{sender} · {}", store::chat_title(conn, chat_id, Some(me))?)
+        format!("{who} · {}", store::chat_title(conn, chat_id, Some(me))?)
     } else {
-        sender.to_owned()
+        who
     };
     // The last three, each with its sender's first name when several
     // people wrote.
@@ -832,10 +844,12 @@ fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message
         && row.deleted_at.is_none())
     .then(|| store::describe_event(conn, &row, Some(me)));
     let mine = row.sender.id() == Some(me);
+    let mentions_you = row.mentions_of(me);
     Message {
         row,
         event_text,
         mine,
+        mentions_you,
     }
 }
 
@@ -1232,6 +1246,7 @@ mod tests {
             body_text: text.into(),
             attachments: Vec::new(),
             event_detail: None,
+            mentions: Vec::new(),
         };
         // Only yours: nothing.
         let mine = [row("1", ME, "Megan Bowen", "hi")];
@@ -1256,6 +1271,16 @@ mod tests {
         assert!(n.body.starts_with("Adele: hi\nRobin: xxx"));
         assert_eq!(n.body.chars().count(), NOTIFICATION_TEXT);
         assert!(n.body.ends_with('…'));
+        // A mention names who mentioned you, even if someone wrote after.
+        let mut mention = row("1", "u3", "Adele Vance", "@Megan look");
+        mention.mentions = vec![store::MentionRow {
+            id: 0,
+            user_id: Some(ME.into()),
+            everyone: false,
+        }];
+        let new = [mention, row("2", "u2", "Robin Kline", "+1")];
+        let n = notification(&c, ONE, &new, ME).unwrap().unwrap();
+        assert_eq!(n.summary, "Adele Vance mentioned you");
     }
 
     #[tokio::test]
