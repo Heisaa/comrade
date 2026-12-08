@@ -52,6 +52,9 @@ pub struct KeyBindings {
     /// `[keys.search]`
     #[serde(default)]
     pub search: BTreeMap<String, KeyList>,
+    /// `[keys.links]`
+    #[serde(default)]
+    pub links: BTreeMap<String, KeyList>,
 }
 
 /// One key (`"q"`) or several (`["q", "ctrl+c"]`).

@@ -125,6 +125,25 @@ impl Graph {
         decode(response, url).await
     }
 
+    /// A file, such as an image in a message, up to `max` bytes.
+    pub async fn get_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        let too_big = || Error::Open(format!("it's larger than {} MB", max >> 20));
+        let mut response = self
+            .send(Method::GET, url, None::<&()>, Retry::Throttled)
+            .await?;
+        if response.content_length().is_some_and(|n| n > max as u64) {
+            return Err(too_big());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len() + chunk.len() > max {
+                return Err(too_big());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// Follow `@odata.nextLink` for up to `max_pages` pages.
     pub async fn get_all<T: DeserializeOwned>(
         &self,

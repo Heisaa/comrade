@@ -18,7 +18,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
 - Reactions, writing @mentions, replying to a specific message
-- Downloading attachments; uploading files
+- Saving attachments to disk; uploading files; images shown in the terminal (the GPUI frontend will show them)
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
 
@@ -126,6 +126,7 @@ comrade/
 │   │   ├── html.rs     # message HTML to plain text and styled runs
 │   │   ├── system_event.rs  # "Robin added Megan", "Call ended · 12 min"
 │   │   ├── notify.rs   # desktop notifications over D-Bus
+│   │   ├── open.rs     # opening links, and downloading images to open
 │   │   ├── config.rs, paths.rs, lock.rs, timestamp.rs
 │   └── tests/fixtures/ # saved Graph JSON
 ├── tui/src/           # package comrade-tui, binary comrade: main.rs (commands),
@@ -366,8 +367,10 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Full-text search over cached messages (FTS5): `/` opens a search pane in place of the chat list, results come newest first with the matches highlighted, and Enter shows the hit in its chat with five messages of context above it
 - [x] Highlight @mentions of you; unread count in the window title. Mentions of you (or `@everyone`) are drawn highlighted, unread ones put `@` in the chat list and "mentioned you" in the desktop notification, and the terminal title reads "(3) comrade" while three chats have unread messages
 - [x] Mark unread, synced through `markChatUnreadForUser`: `u` in the chat list toggles read and unread; in the messages it marks the chat unread and goes back to the list. The newest message from someone else becomes unread, as in the official clients
-- [x] Keybindings in the config file: `[keys]`, `[keys.compose]` and `[keys.search]` map actions to keys, replacing the defaults; the hints follow them, and mistakes stop comrade with a message before the TUI starts. `comrade init` now changes only the IDs in an existing config file, keeping your other settings
-- [x] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README: `packaging/arch/PKGBUILD` builds `comrade-git` from this checkout until there is a public repository. makepkg's LTO flags broke the link on Arch (GCC bytecode in the bundled SQLite that rust-lld can't read), so it builds with `!lto`; checked by running its steps with Arch's build flags on Debian, which has no makepkg
+- [x] Keybindings in the config file: `[keys]`, `[keys.compose]`, `[keys.search]` and `[keys.links]` map actions to keys, replacing the defaults; the hints follow them, and mistakes stop comrade with a message before the TUI starts. `comrade init` now changes only the IDs in an existing config file, keeping your other settings
+- [x] Package as an AUR `-git` PKGBUILD for yourself, with the Funnel setup steps in the README: `packaging/arch/PKGBUILD` builds `comrade-git` from this checkout until there is a public repository. makepkg's LTO flags broke the link on Arch (GCC bytecode in the bundled SQLite that rust-lld can't read), so it builds with `!lto`; checked by running its steps with Arch's build flags on Debian, which has no makepkg. Release builds use Rust's own fat LTO instead (21.4 → 16.8 MB stripped). Switching rustls from aws-lc to ring would save 2 MB more, but rustls 0.23.48 deprecated ring for lacking post-quantum key exchange, so it stays on aws-lc
+- [x] Links: drawn with their site after them ("the PR (github.com)"), bare addresses linked too, and sent to the terminal as OSC 8 hyperlinks (each cell carries the codes, with its real width for ratatui's diff), so foot, kitty, herdr and others make them clickable. `o` lists the open chat's links, shared files and images; Enter opens a link or file in the browser, and downloads an image from `hostedContents` (with the token, only to Graph's own origin) into `~/.cache/comrade/images/` and opens it with `xdg-open`. Only `http`, `https` and `mailto` links, and only PNG, JPEG, GIF, WebP and BMP images (checked by their bytes), are opened
+- [ ] Try links for real: clicking in foot and in herdr, foot's Ctrl+Shift+O, and opening a pasted screenshot from `o`
 
 **M5 GPUI frontend**
 

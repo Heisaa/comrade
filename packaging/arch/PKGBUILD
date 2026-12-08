@@ -16,7 +16,7 @@ optdepends=(
   'tailscale: live updates through Tailscale Funnel'
   'org.freedesktop.secrets: keep the sign-in in a keyring (GNOME Keyring, KeePassXC, KWallet) rather than a file'
   'notification-daemon: desktop notifications for new messages'
-  'xdg-utils: open the browser to sign in'
+  'xdg-utils: open the browser to sign in, and images from messages'
 )
 provides=('comrade')
 conflicts=('comrade')

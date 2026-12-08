@@ -7,6 +7,7 @@
 //! process later.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::graph::Graph;
 use crate::push::{Push, PushEvent, PushOptions, PushStatus};
 use crate::store::{self, ChatSummary, MessageRow, Store};
-use crate::{Error, Result, sync, timestamp};
+use crate::{Error, Result, open, sync, timestamp};
 
 /// Chats fetched at the same time. Graph allows one request per second per
 /// chat, so parallel fetches are for different chats.
@@ -32,6 +33,8 @@ pub struct ApiOptions {
     pub user_id: String,
     /// Live updates; `None` runs without them.
     pub push: Option<PushOptions>,
+    /// Where images from messages are downloaded to open them.
+    pub images_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,9 @@ pub enum Command {
     /// Mark a chat unread, in Teams too: its newest message from someone
     /// else counts as unread again.
     MarkUnread { chat_id: String },
+    /// Open a link in the browser, or download an image from a message and
+    /// open it in the image viewer. Answered with [`Event::Opened`].
+    Open { url: String },
     /// Send a plain-text message. `local_id` comes back in
     /// [`Event::Sent`]. Messages are sent one at a time, in order.
     Send {
@@ -72,6 +78,11 @@ pub enum Event {
     Sent {
         local_id: u64,
         chat_id: String,
+        error: Option<String>,
+    },
+    /// A [`Command::Open`] is done, or `error` says why it failed.
+    Opened {
+        url: String,
         error: Option<String>,
     },
     /// Messages matching `query`, newest first.
@@ -157,7 +168,7 @@ impl Api {
         store: Store,
         options: ApiOptions,
     ) -> (Self, mpsc::UnboundedReceiver<Event>) {
-        Self::start_with(graph, store, options, None)
+        Self::start_with(graph, store, options, Hooks::default())
     }
 
     /// Like `start`, with change notifications fed in by a test.
@@ -172,15 +183,39 @@ impl Api {
         mpsc::Sender<PushEvent>,
     ) {
         let (tx, rx) = mpsc::channel(64);
-        let (api, events) = Self::start_with(graph, store, options, Some(rx));
+        let hooks = Hooks {
+            fake_push: Some(rx),
+            ..Hooks::default()
+        };
+        let (api, events) = Self::start_with(graph, store, options, hooks);
         (api, events, tx)
+    }
+
+    /// Like `start`, with what `Command::Open` would open sent to a test.
+    #[cfg(test)]
+    fn start_recording_opens(
+        graph: Graph,
+        store: Store,
+        options: ApiOptions,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<Event>,
+        mpsc::UnboundedReceiver<open::Opening>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hooks = Hooks {
+            opened: Some(tx),
+            ..Hooks::default()
+        };
+        let (api, events) = Self::start_with(graph, store, options, hooks);
+        (api, events, rx)
     }
 
     fn start_with(
         graph: Graph,
         store: Store,
         options: ApiOptions,
-        fake_push: Option<mpsc::Receiver<PushEvent>>,
+        hooks: Hooks,
     ) -> (Self, mpsc::UnboundedReceiver<Event>) {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
@@ -196,9 +231,20 @@ impl Api {
             sync: SyncState::default(),
             outbox: VecDeque::new(),
             sending: false,
+            images: options.images_dir.clone(),
+            #[cfg(test)]
+            opened: hooks.opened,
         };
-        let task = tokio::spawn(core.run(command_rx, done_rx, options.push, fake_push));
+        let task = tokio::spawn(core.run(command_rx, done_rx, options.push, hooks.fake_push));
         (Self { commands, task }, event_rx)
+    }
+
+    /// An `Api` with no core behind it: what's sent to it comes out of the
+    /// receiver. For testing frontends.
+    pub fn detached() -> (Self, mpsc::UnboundedReceiver<Command>) {
+        let (commands, received) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async {});
+        (Self { commands, task }, received)
     }
 
     pub fn send(&self, command: Command) {
@@ -219,6 +265,14 @@ impl Api {
     }
 }
 
+/// What tests put in place of the outside world.
+#[derive(Default)]
+struct Hooks {
+    fake_push: Option<mpsc::Receiver<PushEvent>>,
+    #[cfg(test)]
+    opened: Option<mpsc::UnboundedSender<open::Opening>>,
+}
+
 struct Core {
     graph: Graph,
     store: Store,
@@ -231,6 +285,10 @@ struct Core {
     /// Messages waiting to be sent: (local ID, chat ID, text).
     outbox: VecDeque<(u64, String, String)>,
     sending: bool,
+    images: PathBuf,
+    /// Tests get what `Command::Open` would open here instead.
+    #[cfg(test)]
+    opened: Option<mpsc::UnboundedSender<open::Opening>>,
 }
 
 /// The chat on screen.
@@ -284,6 +342,10 @@ enum Done {
     Sent {
         local_id: u64,
         chat_id: String,
+        result: Result<()>,
+    },
+    Opened {
+        url: String,
         result: Result<()>,
     },
 }
@@ -408,7 +470,35 @@ impl Core {
             }
             Command::MarkRead { chat_id } => self.mark(chat_id, false).await,
             Command::MarkUnread { chat_id } => self.mark(chat_id, true).await,
+            Command::Open { url } => self.open_url(url),
         }
+    }
+
+    /// Open a link or image in the background; the result comes back as
+    /// `Done::Opened`.
+    fn open_url(&self, url: String) {
+        let (graph, images, done) = (
+            self.graph.clone(),
+            self.images.clone(),
+            self.done_tx.clone(),
+        );
+        #[cfg(test)]
+        let opened = self.opened.clone();
+        tokio::spawn(async move {
+            let prepared = open::prepare(&graph, &images, &url).await;
+            #[cfg(not(test))]
+            let result = match prepared {
+                Ok(opening) => open::launch(opening).await,
+                Err(e) => Err(e),
+            };
+            #[cfg(test)]
+            let result = prepared.map(|opening| {
+                if let Some(opened) = opened {
+                    let _ = opened.send(opening);
+                }
+            });
+            let _ = done.send(Done::Opened { url, result });
+        });
     }
 
     async fn push_event(&mut self, event: PushEvent) {
@@ -550,6 +640,15 @@ impl Core {
                     self.report(&e);
                 }
             },
+            Done::Opened { url, result } => {
+                if let Err(e) = &result {
+                    tracing::warn!(url, "opening failed: {e}");
+                }
+                self.emit(Event::Opened {
+                    url,
+                    error: result.err().map(|e| e.to_string()),
+                });
+            }
         }
     }
 
@@ -919,6 +1018,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opens_links_and_downloads_images_first() {
+        let server = TestServer::start(|req| {
+            if req.path.ends_with("/hostedContents/a/$value") {
+                Reply::bytes(200, b"GIF89a...")
+            } else if req.path.starts_with("/v1.0/me/chats") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let (api, mut events, mut opened) = Api::start_recording_opens(
+            graph,
+            Store::open_in_memory().unwrap(),
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+            },
+        );
+        let image = server.url("/v1.0/chats/c/messages/1/hostedContents/a/$value");
+        for url in [
+            image.clone(),
+            "https://example.com/a".into(),
+            "file:///etc/passwd".into(),
+            server.url("/v1.0/chats/c/messages/1/hostedContents/gone/$value"),
+        ] {
+            api.send(Command::Open { url: url.clone() });
+            let Event::Opened { url: done, error } =
+                next(&mut events, "opened", |e| matches!(e, Event::Opened { .. })).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(done, url);
+            match url.as_str() {
+                u if u == image => {
+                    assert_eq!(error, None);
+                    let open::Opening::File(path) = opened.recv().await.unwrap() else {
+                        panic!("not a file");
+                    };
+                    assert_eq!(std::fs::read(path).unwrap(), b"GIF89a...");
+                }
+                "https://example.com/a" => {
+                    assert_eq!(error, None);
+                    assert_eq!(
+                        opened.recv().await.unwrap(),
+                        open::Opening::Browser(url.clone())
+                    );
+                }
+                _ => assert!(error.is_some(), "{url}"),
+            }
+        }
+        assert!(opened.try_recv().is_err());
+        api.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn sync_open_scroll_back_and_mark_read() {
         let (chats, members, messages) = (
             fixture("chats.json"),
@@ -959,6 +1117,7 @@ mod tests {
             ApiOptions {
                 user_id: ME.into(),
                 push: None,
+                images_dir: dir.path().join("images"),
             },
         );
 
@@ -1151,6 +1310,7 @@ mod tests {
             ApiOptions {
                 user_id: ME.into(),
                 push: None,
+                images_dir: dir.path().join("images"),
             },
         );
 
@@ -1228,6 +1388,7 @@ mod tests {
             ApiOptions {
                 user_id: ME.into(),
                 push: None,
+                images_dir: dir.path().join("images"),
             },
         );
 
@@ -1393,6 +1554,7 @@ mod tests {
             ApiOptions {
                 user_id: ME.into(),
                 push: None,
+                images_dir: dir.path().join("images"),
             },
         );
         api.send(Command::OpenChat {

@@ -9,10 +9,12 @@ use std::sync::Arc;
 use comrade_core::api::{
     Api, ApiOptions, ChatMessages, Command, Event, Message, SearchResult, SyncStatus,
 };
+use comrade_core::html::{self, TargetKind};
 use comrade_core::notify::DesktopNotifier;
+use comrade_core::open::{self as opener, web_url};
 use comrade_core::paths::Paths;
 use comrade_core::push::{PushOptions, PushStatus, Tailscale};
-use comrade_core::store::{self, ChatSummary, Store};
+use comrade_core::store::{self, AttachmentKind, ChatSummary, Store};
 use comrade_core::{Error, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
@@ -35,6 +37,8 @@ pub enum Focus {
     Messages,
     Compose,
     Search,
+    /// The list of links, files and images, over the messages.
+    Links,
 }
 
 pub struct Ui {
@@ -44,6 +48,13 @@ pub struct Ui {
     pub open: Option<OpenChat>,
     /// The search pane, shown instead of the chat list while open.
     pub search: Option<Search>,
+    /// The list of links, files and images in the open chat.
+    pub links: Option<Links>,
+    /// Being opened, for the status bar: its URL and what it is.
+    pub opening: Option<(String, String)>,
+    /// Send links to the terminal as OSC 8 hyperlinks, so they can be
+    /// clicked (or picked with the terminal's own link keys).
+    pub hyperlinks: bool,
     pub compose: TextArea<'static>,
     /// Messages on their way to Graph.
     pub pending: Vec<Pending>,
@@ -93,6 +104,97 @@ pub struct Search {
     pub list: ListState,
 }
 
+pub struct Links {
+    /// Newest first.
+    pub items: Vec<LinkItem>,
+    pub list: ListState,
+    /// Where you were.
+    back: Focus,
+}
+
+impl Links {
+    /// The list with its first item picked; `back` is where closing it goes.
+    pub fn new(items: Vec<LinkItem>, back: Focus) -> Self {
+        let mut list = ListState::default();
+        list.select((!items.is_empty()).then_some(0));
+        Self { items, list, back }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkItem {
+    pub kind: LinkKind,
+    /// The link's text, the file's name, or "Image".
+    pub label: String,
+    /// The site, "email", "file" or "image".
+    pub detail: String,
+    pub url: String,
+    /// Who sent it: a name, or "You".
+    pub from: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Link,
+    Image,
+    File,
+}
+
+/// What you can open in `messages`, newest first, each address once.
+pub fn link_items(messages: &[Message]) -> Vec<LinkItem> {
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for m in messages.iter().rev() {
+        let row = &m.row;
+        if row.deleted_at.is_some() {
+            continue;
+        }
+        let from = if m.mine {
+            "You".to_owned()
+        } else {
+            row.sender.name().unwrap_or("Unknown").to_owned()
+        };
+        let mut add = |kind, label: String, detail: String, url: String| {
+            if seen.insert(url.clone()) {
+                items.push(LinkItem {
+                    kind,
+                    label,
+                    detail,
+                    url,
+                    from: from.clone(),
+                    at: row.created_at,
+                });
+            }
+        };
+        for target in html::targets(&row.body_html) {
+            let Some(url) = web_url(&target.url) else {
+                continue;
+            };
+            match target.kind {
+                TargetKind::Link => {
+                    let detail = opener::site(&url).unwrap_or_else(|| "email".into());
+                    add(LinkKind::Link, target.text, detail, url);
+                }
+                // As written: the core recognizes images on Graph by it.
+                TargetKind::Image => {
+                    add(LinkKind::Image, "Image".into(), "image".into(), target.url)
+                }
+            }
+        }
+        for attachment in &row.attachments {
+            if attachment.kind != AttachmentKind::File {
+                continue;
+            }
+            if let Some(url) = attachment.url.as_deref().and_then(web_url) {
+                let name = attachment.name.clone().unwrap_or_else(|| "File".into());
+                add(LinkKind::File, name, "file".into(), url);
+            }
+        }
+    }
+    items
+}
+
 pub struct Pending {
     pub local_id: u64,
     pub chat_id: String,
@@ -140,6 +242,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
         ApiOptions {
             user_id: me,
             push: Some(push),
+            images_dir: paths.images_dir(),
         },
     );
 
@@ -200,6 +303,8 @@ async fn event_loop(
     let mut ui = Ui::new();
     ui.notifier = notifier;
     ui.keys = keys;
+    // The Linux console would print the link codes.
+    ui.hyperlinks = !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb"));
     let mut input = EventStream::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -253,6 +358,9 @@ impl Ui {
             focus: Focus::Chats,
             open: None,
             search: None,
+            links: None,
+            opening: None,
+            hyperlinks: false,
             compose: compose_box(Vec::new()),
             pending: Vec::new(),
             push: None,
@@ -342,6 +450,18 @@ impl Ui {
                     tokio::spawn(async move { notifier.show(&notification).await });
                 }
             }
+            Event::Opened { url, error } => {
+                let what = match self.opening.take() {
+                    Some((opening, what)) if opening == url => what,
+                    other => {
+                        self.opening = other;
+                        url
+                    }
+                };
+                if let Some(error) = error {
+                    self.error = Some(format!("Couldn't open {what}: {error}"));
+                }
+            }
             Event::Push(status) => self.push = Some(status),
             Event::Sync(status) => self.sync = Some(status),
             Event::Error(message) => self.error = Some(message),
@@ -388,6 +508,7 @@ impl Ui {
         let context = match self.focus {
             Focus::Compose => Context::Compose,
             Focus::Search => Context::Search,
+            Focus::Links => Context::Links,
             Focus::Chats | Focus::Messages => Context::Panes,
         };
         let Some(action) = self.keys.action(context, &key) else {
@@ -396,7 +517,7 @@ impl Ui {
                     self.compose.input(key);
                 }
                 Focus::Search => self.search_typing(key, api),
-                Focus::Chats | Focus::Messages => {}
+                Focus::Chats | Focus::Messages | Focus::Links => {}
             }
             return;
         };
@@ -409,6 +530,7 @@ impl Ui {
                 Focus::Messages => self.messages_action(action, api),
                 Focus::Compose => self.compose_action(action, api),
                 Focus::Search => self.search_action(action, api),
+                Focus::Links => self.links_action(action, api),
             },
         }
     }
@@ -438,9 +560,45 @@ impl Ui {
                 }
                 self.mark_read_if_looking(api);
             }
+            Action::OpenLink => {
+                if let Some(open) = &self.open {
+                    self.links = Some(Links::new(link_items(&open.messages), self.focus));
+                    self.focus = Focus::Links;
+                }
+            }
             _ => return false,
         }
         true
+    }
+
+    fn links_action(&mut self, action: Action, api: &Api) {
+        let Some(links) = &mut self.links else {
+            return;
+        };
+        let count = links.items.len();
+        let current = links.list.selected().unwrap_or(0);
+        match action {
+            Action::LinkUp => links.list.select(Some(current.saturating_sub(1))),
+            Action::LinkDown if count > 0 => links.list.select(Some((current + 1).min(count - 1))),
+            Action::Follow => {
+                let Some(item) = links.list.selected().and_then(|i| links.items.get(i)) else {
+                    return;
+                };
+                api.send(Command::Open {
+                    url: item.url.clone(),
+                });
+                self.opening = Some((item.url.clone(), item.label.clone()));
+                self.close_links();
+            }
+            Action::CloseLinks => self.close_links(),
+            _ => {}
+        }
+    }
+
+    fn close_links(&mut self) {
+        if let Some(links) = self.links.take() {
+            self.focus = links.back;
+        }
     }
 
     fn chat_list_action(&mut self, action: Action, api: &Api) {
@@ -792,6 +950,7 @@ mod tests {
             ApiOptions {
                 user_id: "me".into(),
                 push: None,
+                images_dir: dir.path().join("images"),
             },
         );
         api
@@ -965,6 +1124,128 @@ mod tests {
         ui.on_key(KeyEvent::from(KeyCode::Char('u')), &api);
         assert_eq!(ui.focus, Focus::Chats);
         assert!(ui.looking_at().is_none(), "so it isn't marked read again");
+    }
+
+    #[tokio::test]
+    async fn the_link_list_opens_what_you_pick() {
+        use comrade_core::graph::models::Sender;
+        use comrade_core::store::{AttachmentRow, MessageRow};
+
+        let (api, mut sent) = Api::detached();
+        let message = |id: &str, at: i64, mine: bool, html: &str| Message {
+            row: MessageRow {
+                chat_id: "a".into(),
+                id: id.into(),
+                message_type: "message".into(),
+                sender: Sender::User {
+                    id: Some(if mine { "me" } else { "u1" }.into()),
+                    name: Some(if mine { "Me" } else { "Robin Kline" }.into()),
+                },
+                created_at: at,
+                modified_at: at,
+                edited_at: None,
+                deleted_at: None,
+                reply_to_id: None,
+                body_html: html.into(),
+                body_text: String::new(),
+                attachments: Vec::new(),
+                event_detail: None,
+                mentions: Vec::new(),
+            },
+            event_text: None,
+            mine,
+            mentions_you: Vec::new(),
+        };
+        let image = "https://graph.microsoft.com/v1.0/chats/a/messages/2/hostedContents/x/$value";
+        let mut newer = message(
+            "2",
+            2_000,
+            true,
+            &format!(
+                r#"<p><img src="{image}" alt="image"> and <a href="https://github.com/o/r/pull/1">the PR</a> again</p>"#
+            ),
+        );
+        newer.row.attachments = vec![AttachmentRow {
+            kind: AttachmentKind::File,
+            name: Some("report.pdf".into()),
+            url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+        }];
+        let older = message(
+            "1",
+            1_000,
+            false,
+            r#"<p>See <a href="https://github.com/o/r/pull/1">the PR</a>, https://example.com/x and <a href="javascript:alert(1)">this</a></p>"#,
+        );
+
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        ui.open.as_mut().unwrap().messages = vec![older, newer];
+        ui.focus = Focus::Messages;
+        while sent.try_recv().is_ok() {}
+
+        ui.on_key(KeyEvent::from(KeyCode::Char('o')), &api);
+        assert_eq!(ui.focus, Focus::Links);
+        let items: Vec<(LinkKind, &str, &str, &str)> = ui
+            .links
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| (i.kind, i.label.as_str(), i.detail.as_str(), i.from.as_str()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (LinkKind::Image, "Image", "image", "You"),
+                (LinkKind::Link, "the PR", "github.com", "You"),
+                (LinkKind::File, "report.pdf", "file", "You"),
+                (
+                    LinkKind::Link,
+                    "https://example.com/x",
+                    "example.com",
+                    "Robin Kline"
+                ),
+            ],
+            "newest first, each address once, no javascript:"
+        );
+
+        // q closes the list (it doesn't quit), and o opens it again.
+        ui.on_key(KeyEvent::from(KeyCode::Char('q')), &api);
+        assert_eq!(
+            (ui.focus, ui.links.is_none(), ui.quit),
+            (Focus::Messages, true, false)
+        );
+        ui.on_key(KeyEvent::from(KeyCode::Char('o')), &api);
+
+        ui.on_key(KeyEvent::from(KeyCode::Char('j')), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Char('j')), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        let file = "https://contoso.sharepoint.com/r/report.pdf";
+        assert_eq!(sent.try_recv().unwrap(), Command::Open { url: file.into() });
+        assert_eq!((ui.focus, ui.links.is_none()), (Focus::Messages, true));
+        assert_eq!(ui.opening, Some((file.into(), "report.pdf".into())));
+
+        ui.on_event(
+            Event::Opened {
+                url: file.into(),
+                error: Some("no browser".into()),
+            },
+            &api,
+        );
+        assert_eq!(ui.opening, None);
+        assert_eq!(
+            ui.error.as_deref(),
+            Some("Couldn't open report.pdf: no browser")
+        );
+
+        // The image goes to the core as written, which downloads it.
+        ui.on_key(KeyEvent::from(KeyCode::Char('o')), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            Command::Open { url: image.into() }
+        );
     }
 
     #[tokio::test]

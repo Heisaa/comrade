@@ -5,6 +5,7 @@
 //! | Config                    | `~/.config/comrade/config.toml`          |
 //! | Message cache             | `~/.local/share/comrade/cache.sqlite3`   |
 //! | Lock file, log            | `~/.local/state/comrade/`                |
+//! | Images you opened         | `~/.cache/comrade/images/`               |
 //! | Refresh token (fallback)  | `~/.local/state/comrade/refresh-token`   |
 
 use std::io;
@@ -17,6 +18,7 @@ pub struct Paths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub cache_dir: PathBuf,
 }
 
 impl Paths {
@@ -31,6 +33,7 @@ impl Paths {
                 .state_dir()
                 .unwrap_or(dirs.data_local_dir())
                 .to_path_buf(),
+            cache_dir: dirs.cache_dir().to_path_buf(),
         })
     }
 
@@ -40,6 +43,7 @@ impl Paths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
         }
     }
 
@@ -63,6 +67,12 @@ impl Paths {
         self.state_dir.join("comrade.log")
     }
 
+    /// Images from messages, downloaded to open them. Created (private)
+    /// when the first one is.
+    pub fn images_dir(&self) -> PathBuf {
+        self.cache_dir.join("images")
+    }
+
     /// Create the directories, readable only by you.
     pub fn create_dirs(&self) -> io::Result<()> {
         for dir in [&self.config_dir, &self.data_dir, &self.state_dir] {
@@ -72,7 +82,7 @@ impl Paths {
     }
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)

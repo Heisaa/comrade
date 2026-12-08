@@ -5,12 +5,19 @@
 //! `<p>&nbsp;</p>`, so paragraphs are drawn without gaps between them. Two
 //! Teams tags need help before `html2text` sees them: `<at>` (a mention)
 //! and `<emoji alt="😄">`, which has no text of its own.
+//!
+//! Drawn links name their site after them unless their text already does:
+//! "the build (github.com)". Bare `https://` addresses become links too.
+
+use std::fmt::Write as _;
 
 use html2text::render::RichAnnotation;
 
 /// Link targets given to mentions in [`styled_lines`].
 const MENTION_LINK: &str = "comrade:mention";
 const MENTION_OF_YOU_LINK: &str = "comrade:mention-of-you";
+/// The link target given to the site named after a link.
+const SITE_LINK: &str = "comrade:site";
 
 /// A piece of text with one style.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +41,23 @@ pub struct RunStyle {
     /// An inline image, drawn as `[image]`.
     pub image: bool,
     pub link: Option<String>,
+    /// "(github.com)" after a link.
+    pub site: bool,
+}
+
+/// Something in a message you can open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: TargetKind,
+    /// The link's text, or the image's alt text.
+    pub text: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Link,
+    Image,
 }
 
 /// One drawn line.
@@ -122,6 +146,7 @@ fn run_style(tags: &[RichAnnotation]) -> RunStyle {
                 style.mention = true;
                 style.mention_of_you = true;
             }
+            RichAnnotation::Link(target) if target == SITE_LINK => style.site = true,
             RichAnnotation::Link(target) => style.link = Some(target.clone()),
             _ => {}
         }
@@ -153,12 +178,25 @@ fn tidy(lines: impl Iterator<Item = String>) -> Vec<String> {
 /// (no gap between lines), `<emoji>` becomes its `alt` text, and `<at>`
 /// becomes a link `styled_lines` recognizes, one kind for the `<at>`s
 /// listed in `mention_links` and another for the rest (or plain text when
-/// it's `None`).
+/// it's `None`). For drawing (`mention_links` given), links also get their
+/// site after them, and bare addresses become links.
 fn prepare(html: &str, mention_links: Option<&[i64]>) -> String {
+    let drawing = mention_links.is_some();
     let mut out = String::with_capacity(html.len() + 32);
     let mut rest = html;
+    // Inside an `<a>`: its site, if it has one, and its text so far.
+    let mut anchor: Option<(Option<String>, String)> = None;
+    let text =
+        |out: &mut String, anchor: &mut Option<(Option<String>, String)>, t: &str| match anchor {
+            Some((_, seen)) => {
+                seen.push_str(t);
+                out.push_str(t);
+            }
+            None if drawing => linkify(t, out),
+            None => out.push_str(t),
+        };
     while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
+        text(&mut out, &mut anchor, &rest[..start]);
         rest = &rest[start..];
         let Some(end) = tag_end(rest) else {
             break;
@@ -200,11 +238,218 @@ fn prepare(html: &str, mention_links: Option<&[i64]>) -> String {
                 }
             }
             ("emoji", true) => {}
+            ("a", false) if drawing => {
+                let site = attribute(tag, "href").and_then(|href| crate::open::site(&decode(href)));
+                anchor = Some((site, String::new()));
+                out.push_str(tag);
+            }
+            ("a", true) if drawing => {
+                out.push_str(tag);
+                if let Some((Some(site), seen)) = anchor.take()
+                    && !seen.to_ascii_lowercase().contains(&site)
+                {
+                    let _ = write!(out, " <a href=\"{SITE_LINK}\">({})</a>", escape(&site));
+                }
+            }
             _ => out.push_str(tag),
+        }
+    }
+    text(&mut out, &mut anchor, rest);
+    out
+}
+
+/// What you can open in a message, in order: its links (bare addresses
+/// too) and inline images.
+pub fn targets(html: &str) -> Vec<Target> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    // Inside an `<a href>`: its address and text so far.
+    let mut anchor: Option<(String, String)> = None;
+    let text = |out: &mut Vec<Target>, anchor: &mut Option<(String, String)>, t: &str| match anchor
+    {
+        Some((_, seen)) => seen.push_str(t),
+        None => {
+            for (_, url) in bare_urls(t) {
+                let url = decode(url);
+                out.push(Target {
+                    kind: TargetKind::Link,
+                    text: url.clone(),
+                    url,
+                });
+            }
+        }
+    };
+    while let Some(start) = rest.find('<') {
+        text(&mut out, &mut anchor, &rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = tag_end(rest) else {
+            break;
+        };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        let closing = tag.starts_with("</");
+        let name: String = tag[if closing { 2 } else { 1 }..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match (name.as_str(), closing) {
+            ("a", false) => {
+                anchor = attribute(tag, "href")
+                    .map(|href| (decode(href).trim().to_owned(), String::new()));
+            }
+            ("a", true) => {
+                if let Some((url, seen)) = anchor.take() {
+                    let words = decode(&seen);
+                    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+                    out.push(Target {
+                        kind: TargetKind::Link,
+                        text: if words.is_empty() { url.clone() } else { words },
+                        url,
+                    });
+                }
+            }
+            ("img", false) => {
+                if let Some(src) = attribute(tag, "src") {
+                    let alt = attribute(tag, "alt").map(decode).unwrap_or_default();
+                    out.push(Target {
+                        kind: TargetKind::Image,
+                        text: if alt.trim().is_empty() {
+                            "image".into()
+                        } else {
+                            alt.trim().to_owned()
+                        },
+                        url: decode(src).trim().to_owned(),
+                    });
+                }
+            }
+            ("emoji", false) => {
+                if let (Some((_, seen)), Some(alt)) = (&mut anchor, attribute(tag, "alt")) {
+                    seen.push_str(alt);
+                }
+            }
+            ("br" | "p" | "div", _) => {
+                if let Some((_, seen)) = &mut anchor {
+                    seen.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    text(&mut out, &mut anchor, rest);
+    out
+}
+
+/// Bare addresses in text as links. `text` is still HTML-escaped.
+fn linkify(text: &str, out: &mut String) {
+    let mut done = 0;
+    for (at, url) in bare_urls(text) {
+        out.push_str(&text[done..at]);
+        let _ = write!(out, "<a href=\"{}\">{url}</a>", url.replace('"', "&quot;"));
+        done = at + url.len();
+    }
+    out.push_str(&text[done..]);
+}
+
+/// `http://` and `https://` addresses in HTML-escaped text, with where
+/// each starts. An address ends at a space or a tag, and leaves out
+/// punctuation that ends a sentence around it.
+fn bare_urls(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = ["https://", "http://"]
+        .iter()
+        .filter_map(|scheme| text[from..].find(scheme))
+        .min()
+        .map(|i| from + i)
+    {
+        let rest = &text[at..];
+        let mut len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\u{a0}'))
+            .unwrap_or(rest.len());
+        for stop in ["&nbsp;", "&lt;", "&gt;", "&quot;"] {
+            if let Some(i) = rest[..len].find(stop) {
+                len = i;
+            }
+        }
+        let mut url = &rest[..len];
+        loop {
+            let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+            let trimmed = if trimmed.ends_with(')')
+                && trimmed.matches('(').count() < trimmed.matches(')').count()
+            {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            if trimmed.len() == url.len() {
+                break;
+            }
+            url = trimmed;
+        }
+        let preceded_by_word = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        if url.len() > url.find("//").unwrap_or(0) + 2 && !preceded_by_word {
+            found.push((at, url));
+        }
+        from = at + len.max(1);
+    }
+    found
+}
+
+/// Decode the entities Teams writes: `&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&nbsp;` and numeric ones.
+fn decode(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = rest[1..]
+            .find(';')
+            .filter(|&end| end <= 10)
+            .map(|end| &rest[1..=end]);
+        let decoded = entity.and_then(|e| match e {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => {
+                let code = match e.strip_prefix('#')? {
+                    hex if hex.starts_with(['x', 'X']) => {
+                        u32::from_str_radix(&hex[1..], 16).ok()?
+                    }
+                    dec => dec.parse().ok()?,
+                };
+                char::from_u32(code)
+            }
+        });
+        match (entity, decoded) {
+            (Some(e), Some(c)) => {
+                out.push(c);
+                rest = &rest[e.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &rest[1..];
+            }
         }
     }
     out.push_str(rest);
     out
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Index of the `>` that ends the tag at the start of `s`, skipping quoted
@@ -342,6 +587,111 @@ mod tests {
         assert!(find("x").code);
         assert!(find("fn main() {}").pre);
         assert!(find("[image]").image);
+    }
+
+    #[test]
+    fn links_name_their_site() {
+        let html = concat!(
+            r#"<p>See <a href="https://www.github.com/o/r/pull/1">the PR</a>, "#,
+            r#"<a href="https://example.com/a" title="x">https://example.com/a</a> and "#,
+            r#"<a href="mailto:robin@example.com">Robin</a></p>"#,
+        );
+        let lines = styled_lines(html, 200, &[]);
+        assert_eq!(
+            plain(&lines),
+            ["See the PR (github.com), https://example.com/a and Robin"]
+        );
+        let site: Vec<&str> = lines[0]
+            .iter()
+            .filter(|r| r.style.site)
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(site, ["(github.com)"]);
+        assert!(
+            lines[0]
+                .iter()
+                .filter(|r| r.style.site)
+                .all(|r| r.style.link.is_none())
+        );
+        // Plain text (search, notifications) doesn't name the site.
+        assert_eq!(
+            to_text(html),
+            "See [the PR], [https://example.com/a] and [Robin]"
+        );
+    }
+
+    #[test]
+    fn bare_addresses_become_links() {
+        let html = "<p>see https://example.com/a?b=1&amp;c=2. Or (https://en.wikipedia.org/wiki/A_(b)), &lt;http://x.org&gt; xhttp://no</p>";
+        let lines = styled_lines(html, 200, &[]);
+        let links: Vec<(&str, &str)> = lines[0]
+            .iter()
+            .filter_map(|r| Some((r.text.as_str(), r.style.link.as_deref()?)))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (
+                    "https://example.com/a?b=1&c=2",
+                    "https://example.com/a?b=1&c=2"
+                ),
+                (
+                    "https://en.wikipedia.org/wiki/A_(b)",
+                    "https://en.wikipedia.org/wiki/A_(b)"
+                ),
+                ("http://x.org", "http://x.org"),
+            ]
+        );
+        assert_eq!(
+            plain(&lines),
+            [
+                "see https://example.com/a?b=1&c=2. Or (https://en.wikipedia.org/wiki/A_(b)), <http://x.org> xhttp://no"
+            ]
+        );
+        // Not inside a link or a mention.
+        let html = r#"<a href="https://a.example">https://b.example</a>"#;
+        let lines = styled_lines(html, 200, &[]);
+        assert_eq!(lines[0][0].style.link.as_deref(), Some("https://a.example"));
+    }
+
+    #[test]
+    fn targets_in_order() {
+        let html = concat!(
+            r#"<p>Hi <at id="0">Robin</at>, <a href="https://github.com/o/r?a=1&amp;b=2">the&nbsp;<b>PR</b></a> "#,
+            r#"<img src="https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/x/$value" alt="image"> "#,
+            r#"and https://example.com/z. <a href="https://e.example"><img src="https://e.example/i.gif"></a></p>"#,
+            r#"<p><img src='https://g.example/1.png'><a name="n">anchor</a></p>"#,
+        );
+        let all = targets(html);
+        let got: Vec<(TargetKind, &str, &str)> = all
+            .iter()
+            .map(|t| (t.kind, t.text.as_str(), t.url.as_str()))
+            .collect();
+        use TargetKind::{Image, Link};
+        assert_eq!(
+            got,
+            [
+                (Link, "the PR", "https://github.com/o/r?a=1&b=2"),
+                (
+                    Image,
+                    "image",
+                    "https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/x/$value"
+                ),
+                (Link, "https://example.com/z", "https://example.com/z"),
+                (Image, "image", "https://e.example/i.gif"),
+                (Link, "https://e.example", "https://e.example"),
+                (Image, "image", "https://g.example/1.png"),
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_entities() {
+        assert_eq!(
+            decode("a&amp;b&lt;&gt;&quot;&apos;&#39;&#x41;&nbsp;"),
+            "a&b<>\"''A\u{a0}"
+        );
+        assert_eq!(decode("AT&T & co;&bogus;"), "AT&T & co;&bogus;");
     }
 
     #[test]

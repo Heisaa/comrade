@@ -47,6 +47,10 @@ pub enum Error {
     #[error("{0}")]
     Push(String),
 
+    /// A link or image couldn't be opened; the text says why.
+    #[error("{0}")]
+    Open(String),
+
     #[error("the cache thread has stopped")]
     StoreClosed,
 

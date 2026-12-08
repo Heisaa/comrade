@@ -1,11 +1,12 @@
 //! Key bindings: what each key does where, from the defaults below and
 //! `[keys]` in the config file.
 //!
-//! Keys are bound to actions in three places: the chat list and messages
-//! (`[keys]`), the compose box (`[keys.compose]`) and the search box
-//! (`[keys.search]`). Naming an action in the config replaces its default
-//! keys. Quit, refresh and redraw also work while you type in a box, with
-//! their keys that don't type text (`ctrl+c`, not `q`).
+//! Keys are bound to actions in four places: the chat list and messages
+//! (`[keys]`), the compose box (`[keys.compose]`), the search box
+//! (`[keys.search]`) and the list of links (`[keys.links]`). Naming an
+//! action in the config replaces its default keys. Quit, refresh and redraw
+//! work everywhere; while you type in a box, only with their keys that
+//! don't type text (`ctrl+c`, not `q`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -34,6 +35,7 @@ pub enum Action {
     Write,
     MarkUnread,
     Search,
+    OpenLink,
     // Compose box.
     Send,
     Newline,
@@ -47,6 +49,11 @@ pub enum Action {
     Show,
     CloseSearch,
     SearchToMessages,
+    // The list of links.
+    LinkUp,
+    LinkDown,
+    Follow,
+    CloseLinks,
 }
 
 impl Action {
@@ -62,16 +69,23 @@ pub enum Context {
     Panes,
     Compose,
     Search,
+    Links,
 }
 
 impl Context {
-    const ALL: [Context; 3] = [Context::Panes, Context::Compose, Context::Search];
+    const ALL: [Context; 4] = [
+        Context::Panes,
+        Context::Compose,
+        Context::Search,
+        Context::Links,
+    ];
 
     fn table(self) -> &'static str {
         match self {
             Context::Panes => "[keys]",
             Context::Compose => "[keys.compose]",
             Context::Search => "[keys.search]",
+            Context::Links => "[keys.links]",
         }
     }
 
@@ -80,7 +94,13 @@ impl Context {
             Context::Panes => PANES,
             Context::Compose => COMPOSE,
             Context::Search => SEARCH,
+            Context::Links => LINKS,
         }
+    }
+
+    /// You type text here, so keys that type can't be bound.
+    fn types(self) -> bool {
+        matches!(self, Context::Compose | Context::Search)
     }
 }
 
@@ -104,6 +124,7 @@ const PANES: &[(&str, Action, &[&str])] = &[
     ("mark_unread", Action::MarkUnread, &["u"]),
     // Not "search": that's the [keys.search] table.
     ("find", Action::Search, &["/"]),
+    ("open_link", Action::OpenLink, &["o"]),
 ];
 
 const COMPOSE: &[(&str, Action, &[&str])] = &[
@@ -121,6 +142,13 @@ const SEARCH: &[(&str, Action, &[&str])] = &[
     ("show", Action::Show, &["enter"]),
     ("close", Action::CloseSearch, &["esc"]),
     ("messages", Action::SearchToMessages, &["tab"]),
+];
+
+const LINKS: &[(&str, Action, &[&str])] = &[
+    ("up", Action::LinkUp, &["up", "k", "ctrl+p"]),
+    ("down", Action::LinkDown, &["down", "j", "ctrl+n"]),
+    ("open", Action::Follow, &["enter", "o"]),
+    ("close", Action::CloseLinks, &["esc", "q"]),
 ];
 
 /// A key with its modifiers. Letters carry Shift in their case: `G`, not
@@ -305,6 +333,7 @@ impl Keymap {
                 Context::Panes => &config.main,
                 Context::Compose => &config.compose,
                 Context::Search => &config.search,
+                Context::Links => &config.links,
             };
             map.add(context, overrides)?;
         }
@@ -337,7 +366,7 @@ impl Keymap {
             let mut keys = Vec::with_capacity(written.len());
             for text in written {
                 let key: Key = text.parse().map_err(|e| format!("{table} {name}: {e}"))?;
-                if context != Context::Panes && key.types_text() {
+                if context.types() && key.types_text() {
                     return Err(format!(
                         "{table} {name}: {text:?} would stop you typing it; use a key with ctrl or alt"
                     ));
@@ -359,15 +388,15 @@ impl Keymap {
         Ok(())
     }
 
-    /// The action for a key pressed in `context`. While typing in a box,
-    /// only that box's keys and the anywhere-keys that don't type text
-    /// count; other keys go to the text.
+    /// The action for a key pressed in `context`, or else an anywhere-action.
+    /// While typing in a box, only that box's keys and the anywhere-keys
+    /// that don't type text count; other keys go to the text.
     pub fn action(&self, context: Context, event: &KeyEvent) -> Option<Action> {
         let key = Key::from_event(event);
         if let Some(action) = self.actions.get(&(context, key)) {
             return Some(*action);
         }
-        if context == Context::Panes || key.types_text() {
+        if context == Context::Panes || (context.types() && key.types_text()) {
             return None;
         }
         self.actions
@@ -440,7 +469,7 @@ mod tests {
         KeyBindings {
             main: table(main),
             compose: table(compose),
-            search: BTreeMap::new(),
+            ..KeyBindings::default()
         }
     }
 
@@ -526,6 +555,21 @@ mod tests {
             act(Context::Search, KeyCode::Enter, none),
             Some(Action::Show)
         );
+        // The list of links isn't a text box: plain letters work, and the
+        // anywhere-keys it doesn't use too.
+        assert_eq!(
+            act(Context::Links, KeyCode::Char('q'), none),
+            Some(Action::CloseLinks)
+        );
+        assert_eq!(
+            act(Context::Links, KeyCode::Char('r'), none),
+            Some(Action::Refresh)
+        );
+        assert_eq!(
+            act(Context::Links, KeyCode::Char('c'), ctrl),
+            Some(Action::Quit)
+        );
+        assert_eq!(act(Context::Links, KeyCode::Char('u'), none), None);
     }
 
     #[test]
@@ -606,6 +650,7 @@ mod tests {
                 Context::Panes => keys,
                 Context::Compose => keys["compose"].as_table().unwrap(),
                 Context::Search => keys["search"].as_table().unwrap(),
+                Context::Links => keys["links"].as_table().unwrap(),
             };
             let listed: Vec<&String> = table.keys().filter(|k| table[*k].is_array()).collect();
             assert_eq!(

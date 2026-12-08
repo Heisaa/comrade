@@ -59,6 +59,20 @@ impl Urls {
         }
     }
 
+    /// An image in a message (`…/hostedContents/{id}/$value`) on this
+    /// Graph: the only URLs comrade sends your token to outside its own
+    /// calls, so the scheme, host and port have to match exactly.
+    pub fn is_hosted_content(&self, url: &str) -> bool {
+        let (Ok(base), Ok(url)) = (url::Url::parse(&self.base), url::Url::parse(url)) else {
+            return false;
+        };
+        url.origin() == base.origin()
+            && url.query().is_none()
+            && url.path().contains("/hostedContents/")
+            && url.path().ends_with("/$value")
+            && !url.path().contains("/../")
+    }
+
     pub fn me(&self) -> String {
         format!("{}/me", self.base)
     }
@@ -187,6 +201,28 @@ mod tests {
 
     fn urls() -> Urls {
         Urls::default()
+    }
+
+    #[test]
+    fn hosted_contents_only_on_graph() {
+        let u = urls();
+        let image = format!("{B}/chats/{CHAT}/messages/1615971548136/hostedContents/aWQ9/$value");
+        assert!(u.is_hosted_content(&image));
+        assert!(u.is_hosted_content(&image.replace("graph.microsoft.com", "GRAPH.microsoft.com")));
+        for not in [
+            image.replace("https://", "http://"),
+            image.replace("graph.microsoft.com", "graph.microsoft.com.evil.example"),
+            image.replace("graph.microsoft.com", "evil.example/graph.microsoft.com"),
+            image.replace("graph.microsoft.com", "graph.microsoft.com:8443"),
+            image.replace("graph.microsoft.com", "user@evil.example"),
+            format!("{image}?x=1"),
+            format!("{B}/me"),
+            format!("{B}/chats/{CHAT}/messages/1/hostedContents/x/$value/../../../me"),
+            "https://us-api.asm.skype.com/v1/objects/0-weu-d1/views/imgo".to_owned(),
+            "not a url".to_owned(),
+        ] {
+            assert!(!u.is_hosted_content(&not), "{not}");
+        }
     }
 
     /// The query parameters of `url`, decoded.

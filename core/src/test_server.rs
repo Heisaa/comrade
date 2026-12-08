@@ -26,7 +26,7 @@ impl Request {
 pub struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
 }
 
 impl Reply {
@@ -34,7 +34,15 @@ impl Reply {
         Self {
             status,
             headers: Vec::new(),
-            body: String::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn bytes(status: u16, body: &[u8]) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body: body.to_vec(),
         }
     }
 
@@ -42,7 +50,7 @@ impl Reply {
         Self {
             status,
             headers: vec![("Content-Type".into(), "application/json".into())],
-            body: body.into(),
+            body: body.as_bytes().to_vec(),
         }
     }
 
@@ -90,7 +98,7 @@ impl TestServer {
                     }
                     head.push_str("\r\n");
                     let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(reply.body.as_bytes()).await;
+                    let _ = stream.write_all(&reply.body).await;
                     let _ = stream.shutdown().await;
                 });
             }

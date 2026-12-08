@@ -1,11 +1,18 @@
 //! Drawing the chat view.
 
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU16;
+
 use comrade_core::api::{Message, SearchResult, SyncStatus};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
+use comrade_core::open::web_url;
 use comrade_core::push::PushStatus;
-use comrade_core::store::{ChatSummary, HIGHLIGHT_END, HIGHLIGHT_START, MessageRow};
+use comrade_core::store::{
+    AttachmentKind, ChatSummary, HIGHLIGHT_END, HIGHLIGHT_START, MessageRow,
+};
 use ratatui::Frame;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -15,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::LOCAL_OFFSET;
 use crate::keys::{Action, Context, Keymap};
-use crate::view::{Focus, Ui};
+use crate::view::{Focus, LinkItem, Ui};
 
 /// Message bodies start after "HH:MM  ".
 const INDENT: usize = 7;
@@ -40,18 +47,33 @@ pub struct Rendered {
     lines: Vec<Line<'static>>,
     /// Each message's first line.
     starts: Vec<(String, usize)>,
+    links: Vec<LineLink>,
+}
+
+/// A link in the rendered lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLink {
+    line: usize,
+    /// Columns from the pane's left edge.
+    col: usize,
+    width: usize,
+    url: String,
+    /// The same for every piece of one link, so the terminal treats a
+    /// wrapped link as one.
+    id: u64,
 }
 
 pub fn draw(frame: &mut Frame, ui: &mut Ui) {
     let [main, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-    if main.width < 70 {
+    let messages = if main.width < 70 {
         // Too narrow for two panes: show the one in focus.
         match ui.focus {
             Focus::Chats => draw_chats(frame, main, ui),
             Focus::Search => draw_search(frame, main, ui),
-            Focus::Messages | Focus::Compose => draw_messages(frame, main, ui),
+            Focus::Messages | Focus::Compose | Focus::Links => draw_messages(frame, main, ui),
         }
+        main
     } else {
         let list_width = (main.width * 3 / 10).clamp(28, 44);
         let [left, right] =
@@ -62,6 +84,10 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
             draw_chats(frame, left, ui);
         }
         draw_messages(frame, right, ui);
+        right
+    };
+    if ui.links.is_some() {
+        draw_links(frame, messages, ui);
     }
     draw_status(frame, status, ui);
     if let Some(PushStatus::ApproveFunnel { url }) = &ui.push {
@@ -395,6 +421,7 @@ fn split_at_width(s: &str, width: usize) -> (&str, &str) {
 
 fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     let focused = ui.focus != Focus::Chats;
+    let hyperlinks = ui.hyperlinks;
     let title = ui.open_title().unwrap_or("comrade").to_owned();
     let block = pane(&title, focused);
     let mut inner = block.inner(area);
@@ -441,7 +468,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         r.width != inner.width || r.version != open.version || r.highlight != open.highlight
     });
     if stale {
-        let (lines, starts) = render_messages(
+        let (lines, starts, links) = render_messages(
             &open.messages,
             usize::from(inner.width),
             open.highlight.as_deref(),
@@ -464,6 +491,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             oldest_id,
             lines,
             starts,
+            links,
         });
     }
     let Some(rendered) = &open.rendered else {
@@ -506,6 +534,49 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ..inner
     };
     frame.render_widget(Paragraph::new(visible), area);
+    if hyperlinks {
+        // Rendered line n is line n + 1 of what's drawn (the top line
+        // comes first), and `start` of those are scrolled off.
+        let shown = usize::from(shown);
+        for link in &rendered.links {
+            let Some(row) = (link.line + 1)
+                .checked_sub(start)
+                .filter(|&row| row < shown)
+            else {
+                continue;
+            };
+            let y = area.y + u16::try_from(row).unwrap_or(u16::MAX);
+            hyperlink(frame.buffer_mut(), area, y, link);
+        }
+    }
+}
+
+/// Make a link's cells an OSC 8 hyperlink. Each cell carries the codes
+/// around its own character (and its real width, so ratatui isn't misled by
+/// their length): the terminal gets them whenever the cell is redrawn, and
+/// the same character under another link, or none, counts as a change.
+fn hyperlink(buffer: &mut Buffer, area: Rect, y: u16, link: &LineLink) {
+    let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let start = area.x.saturating_add(to_u16(link.col));
+    let end = start.saturating_add(to_u16(link.width)).min(area.right());
+    let mut x = start;
+    while x < end {
+        let cell = &mut buffer[(x, y)];
+        let symbol = cell.symbol().to_owned();
+        let width = NonZeroU16::new(to_u16(symbol.width())).unwrap_or(NonZeroU16::MIN);
+        cell.set_symbol(&format!(
+            "\x1b]8;id={:x};{}\x1b\\{symbol}\x1b]8;;\x1b\\",
+            link.id, link.url
+        ))
+        .set_diff_option(CellDiffOption::ForcedWidth(width));
+        x = x.saturating_add(width.get());
+    }
+}
+
+fn link_id(message_id: &str, url: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    (message_id, url).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The compose box: a rule, then up to six lines of text.
@@ -578,17 +649,19 @@ fn pending_line(text: &str, width: usize) -> Line<'static> {
 
 /// All messages as lines `width` columns wide: day separators, one header
 /// per run of messages from the same person, system events on one line.
-/// Also returns where each message starts; `highlight` gets a bar beside it.
+/// Also returns where each message starts, and where the links are;
+/// `highlight` gets a bar beside it.
 pub fn render_messages(
     messages: &[Message],
     width: usize,
     highlight: Option<&str>,
-) -> (Vec<Line<'static>>, Vec<(String, usize)>) {
+) -> (Vec<Line<'static>>, Vec<(String, usize)>, Vec<LineLink>) {
     let today = today();
     let body_width = width.saturating_sub(INDENT).max(10);
     let indent = || Span::raw(" ".repeat(INDENT));
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut starts = Vec::with_capacity(messages.len());
+    let mut links = Vec::new();
     let mut prev: Option<&Message> = None;
     let mut finish = |lines: &mut Vec<Line<'static>>, row: &MessageRow, first: usize| {
         starts.push((row.id.clone(), first));
@@ -674,13 +747,39 @@ pub fn render_messages(
         } else {
             for runs in html::styled_lines(&row.body_html, body_width, &m.mentions_you) {
                 let mut spans = vec![indent()];
-                spans.extend(
-                    runs.into_iter()
-                        .map(|r| Span::styled(r.text, run_style(&r.style))),
-                );
+                let mut col = INDENT;
+                for run in runs {
+                    let width = run.text.width();
+                    if let Some(url) = run.style.link.as_deref().and_then(web_url) {
+                        links.push(LineLink {
+                            line: lines.len(),
+                            col,
+                            width,
+                            id: link_id(&row.id, &url),
+                            url,
+                        });
+                    }
+                    col += width;
+                    spans.push(Span::styled(run.text, run_style(&run.style)));
+                }
                 lines.push(Line::from(spans));
             }
-            for placeholder in row.attachments.iter().filter_map(|a| a.placeholder()) {
+            for attachment in &row.attachments {
+                let Some(placeholder) = attachment.placeholder() else {
+                    continue;
+                };
+                let url = attachment.url.as_deref().and_then(web_url);
+                if attachment.kind == AttachmentKind::File
+                    && let Some(url) = url
+                {
+                    links.push(LineLink {
+                        line: lines.len(),
+                        col: INDENT,
+                        width: placeholder.width(),
+                        id: link_id(&row.id, &url),
+                        url,
+                    });
+                }
                 lines.push(Line::from(vec![
                     indent(),
                     Span::styled(placeholder, Style::new().dim()),
@@ -702,7 +801,7 @@ pub fn render_messages(
         finish(&mut lines, row, first);
         prev = Some(m);
     }
-    (lines, starts)
+    (lines, starts, links)
 }
 
 /// A bar in the gutter, beside a highlighted message's lines.
@@ -765,6 +864,9 @@ fn run_style(s: &RunStyle) -> Style {
     if s.image {
         style = style.add_modifier(Modifier::DIM | Modifier::ITALIC);
     }
+    if s.site {
+        style = style.add_modifier(Modifier::DIM);
+    }
     style
 }
 
@@ -792,6 +894,9 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
     // First: it's about what you just did, and goes with your next key.
     if let Some(error) = &ui.error {
         add(Span::styled(error.clone(), Style::new().fg(Color::Red)));
+    }
+    if let Some((_, what)) = &ui.opening {
+        add(Span::styled(format!("opening {what}…"), Style::new().dim()));
     }
     if let Some(push) = &ui.push {
         add(match push {
@@ -850,7 +955,12 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
 /// What the keys do where you are, from your bindings: "↑↓ move  ⏎ open…".
 fn status_hints(keys: &Keymap, focus: Focus) -> String {
     let first = |context, action| keys.first(context, action).map(|k| k.to_string());
-    let (panes, compose, search) = (Context::Panes, Context::Compose, Context::Search);
+    let (panes, compose, search, links) = (
+        Context::Panes,
+        Context::Compose,
+        Context::Search,
+        Context::Links,
+    );
     let scroll = || {
         let parts: Vec<String> = [
             keys.pair(panes, Action::Up, Action::Down),
@@ -873,6 +983,7 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
         Focus::Messages => vec![
             (scroll(), "scroll"),
             (first(panes, Action::Write), "write"),
+            (first(panes, Action::OpenLink), "links"),
             (first(panes, Action::MarkUnread), "unread"),
             (first(panes, Action::Back), "chats"),
         ],
@@ -895,6 +1006,11 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (first(search, Action::Show), "show"),
             (first(search, Action::CloseSearch), "close"),
         ],
+        Focus::Links => vec![
+            (keys.pair(links, Action::LinkUp, Action::LinkDown), "move"),
+            (first(links, Action::Follow), "open"),
+            (first(links, Action::CloseLinks), "close"),
+        ],
     };
     let parts: Vec<String> = list
         .into_iter()
@@ -914,6 +1030,63 @@ fn hints(list: &[(Option<crate::keys::Key>, &str)], separator: &str) -> String {
     } else {
         format!(" {} ", parts.join(separator))
     }
+}
+
+/// The open chat's links, files and images, over the messages.
+fn draw_links(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    let Some(links) = &mut ui.links else {
+        return;
+    };
+    let width = area.width.saturating_sub(4).min(100);
+    let rows = u16::try_from(links.items.len().max(1)).unwrap_or(u16::MAX);
+    let height = rows.saturating_add(2).min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = pane("Links, files and images", true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if links.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Nothing to open in the messages loaded.".dim()),
+            inner,
+        );
+        return;
+    }
+    let today = today();
+    let items: Vec<ListItem> = links
+        .items
+        .iter()
+        .map(|item| link_item(item, usize::from(inner.width), today))
+        .collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(Color::DarkGray)),
+        inner,
+        &mut links.list,
+    );
+}
+
+/// " the PR  github.com ……… Robin  14:02"
+fn link_item(item: &LinkItem, width: usize, today: Date) -> ListItem<'static> {
+    let right = format!("{}  {} ", item.from, list_time(item.at, today));
+    let right = fit(&right, width / 3);
+    // A space before the label, two after it and two before `right`.
+    let room = width.saturating_sub(right.width() + 5);
+    let detail = fit(&item.detail, room / 3);
+    let label = fit(&item.label, room.saturating_sub(detail.width()).max(1));
+    let used = 1 + label.width() + 2 + detail.width() + right.width();
+    ListItem::new(Line::from(vec![
+        Span::raw(" "),
+        Span::raw(label),
+        Span::raw("  "),
+        Span::styled(detail, Style::new().fg(ACCENT)),
+        Span::raw(" ".repeat(width.saturating_sub(used))),
+        Span::styled(right, Style::new().dim()),
+    ]))
 }
 
 fn draw_approval(frame: &mut Frame, area: Rect, url: &str) {
@@ -1091,6 +1264,283 @@ mod tests {
             mine: false,
             mentions_you: Vec::new(),
         }
+    }
+
+    /// The links in a drawn buffer, by row: their text and address.
+    fn buffer_links(buffer: &Buffer) -> Vec<(u16, String, String)> {
+        let mut found: Vec<(u16, String, String)> = Vec::new();
+        for y in 0..buffer.area.height {
+            let mut last_x = None;
+            for x in 0..buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                let Some(rest) = symbol.strip_prefix("\x1b]8;id=") else {
+                    continue;
+                };
+                let (_, rest) = rest.split_once(';').unwrap();
+                let (url, rest) = rest.split_once("\x1b\\").unwrap();
+                let shown = rest.strip_suffix("\x1b]8;;\x1b\\").unwrap();
+                match found.last_mut() {
+                    Some((row, text, u))
+                        if *row == y && u == url && last_x == Some(x.saturating_sub(1)) =>
+                    {
+                        text.push_str(shown)
+                    }
+                    _ => found.push((y, shown.to_owned(), url.to_owned())),
+                }
+                last_x = Some(x);
+            }
+        }
+        found
+    }
+
+    /// Bytes for a terminal, applied the way one would: cursor moves,
+    /// OSC 8 links and characters; colours ignored.
+    struct Emulator {
+        cells: Vec<Vec<(char, Option<String>)>>,
+        x: usize,
+        y: usize,
+        link: Option<String>,
+    }
+
+    impl Emulator {
+        fn new(width: usize, height: usize) -> Self {
+            Self {
+                cells: vec![vec![(' ', None); width]; height],
+                x: 0,
+                y: 0,
+                link: None,
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let mut chars = text.chars();
+            while let Some(c) = chars.next() {
+                if c != '\x1b' {
+                    self.cells[self.y][self.x] = (c, self.link.clone());
+                    self.x += c.width().unwrap_or(1).max(1);
+                    continue;
+                }
+                match chars.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        for p in chars.by_ref() {
+                            if p.is_ascii_alphabetic() {
+                                if p == 'H' {
+                                    let (row, col) = params.split_once(';').unwrap();
+                                    self.y = row.parse::<usize>().unwrap() - 1;
+                                    self.x = col.parse::<usize>().unwrap() - 1;
+                                }
+                                if p == 'J' {
+                                    for row in &mut self.cells {
+                                        row.fill((' ', None));
+                                    }
+                                }
+                                break;
+                            }
+                            params.push(p);
+                        }
+                    }
+                    Some(']') => {
+                        let mut body = String::new();
+                        while let Some(p) = chars.next() {
+                            if p == '\x07' {
+                                break;
+                            }
+                            if p == '\x1b' {
+                                chars.next();
+                                break;
+                            }
+                            body.push(p);
+                        }
+                        if let Some(rest) = body.strip_prefix("8;") {
+                            let (_, url) = rest.split_once(';').unwrap();
+                            self.link = (!url.is_empty()).then(|| url.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Linked text by row, like `buffer_links`.
+        fn links(&self) -> Vec<(u16, String, String)> {
+            let mut found: Vec<(u16, String, String)> = Vec::new();
+            for (y, row) in self.cells.iter().enumerate() {
+                let mut previous: Option<&String> = None;
+                for (c, link) in row {
+                    match (link, previous) {
+                        (Some(url), Some(p)) if p == url => found.last_mut().unwrap().1.push(*c),
+                        (Some(url), _) => found.push((y as u16, c.to_string(), url.clone())),
+                        _ => {}
+                    }
+                    previous = link.as_ref();
+                }
+            }
+            found
+        }
+
+        fn row(&self, y: usize) -> String {
+            self.cells[y].iter().map(|(c, _)| c).collect()
+        }
+    }
+
+    #[test]
+    fn links_reach_the_terminal_and_follow_the_scroll() {
+        use crate::view::OpenChat;
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let mut ui = Ui::new();
+        ui.hyperlinks = true;
+        let mut open = OpenChat::new("c".into());
+        let base = 1_700_000_000_000;
+        open.messages = (0..12)
+            .map(|i| {
+                let html = match i {
+                    // Same text as the link, just above it, unlinked.
+                    5 => "<p>see the PR</p>".to_owned(),
+                    6 => r#"<p>see <a href="https://github.com/o/r/pull/1">the PR</a></p>"#
+                        .to_owned(),
+                    _ => format!("<p>message {i}</p>"),
+                };
+                message(&i.to_string(), robin(), base + i * 1000, &html)
+            })
+            .collect();
+        open.messages[9].row.attachments = vec![comrade_core::store::AttachmentRow {
+            kind: AttachmentKind::File,
+            name: Some("report.pdf".into()),
+            url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+        }];
+        ui.open = Some(open);
+        ui.focus = Focus::Messages;
+
+        /// What the backend writes, kept where the test can read it.
+        #[derive(Clone, Default)]
+        struct Output(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Output::default();
+        let written = || std::mem::take(&mut *output.0.borrow_mut());
+
+        let area = Rect::new(0, 0, 60, 14);
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(output.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        let mut screen = Emulator::new(60, 14);
+        let pr = "https://github.com/o/r/pull/1";
+        let file = "https://contoso.sharepoint.com/r/report.pdf";
+
+        let mut previous_row = None;
+        for scroll in [0, 1, 2, 5] {
+            ui.open.as_mut().unwrap().scroll = scroll;
+            let drawn = buffer_links(terminal.draw(|f| draw(f, &mut ui)).unwrap().buffer);
+            screen.feed(&written());
+            // What the terminal shows is what was drawn, links included.
+            assert_eq!(screen.links(), drawn, "scrolled {scroll}");
+            let pr_rows: Vec<u16> = drawn
+                .iter()
+                .filter(|(_, text, url)| text == "the PR" && url == pr)
+                .map(|(row, _, _)| *row)
+                .collect();
+            assert_eq!(pr_rows.len(), 1, "{drawn:?}");
+            assert!(screen.row(usize::from(pr_rows[0])).contains("see the PR"));
+            if let Some(previous) = previous_row {
+                assert!(
+                    pr_rows[0] > previous,
+                    "the link moves down as you scroll up"
+                );
+            }
+            previous_row = Some(pr_rows[0]);
+            if scroll < 3 {
+                assert!(
+                    drawn.contains(&(
+                        drawn[drawn.len() - 1].0,
+                        "[file: report.pdf]".into(),
+                        file.into()
+                    )),
+                    "{drawn:?}"
+                );
+            }
+            // The site after the link isn't part of it.
+            assert!(
+                drawn
+                    .iter()
+                    .all(|(_, text, _)| !text.contains("github.com"))
+            );
+        }
+
+        // Turned off: the next frame takes them away again.
+        ui.hyperlinks = false;
+        terminal.draw(|f| draw(f, &mut ui)).unwrap();
+        screen.feed(&written());
+        assert_eq!(screen.links(), []);
+    }
+
+    #[test]
+    fn link_list() {
+        use crate::view::{LinkItem, LinkKind, Links, OpenChat};
+
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let now = comrade_core::timestamp::now_ms();
+        let mut ui = Ui::new();
+        let mut open = OpenChat::new("c".into());
+        open.messages = vec![message(
+            "1",
+            robin(),
+            now,
+            r#"<p>See <a href="https://www.github.com/o/r/pull/1">the PR</a> and https://example.com/x</p>"#,
+        )];
+        ui.open = Some(open);
+        let item = |kind, label: &str, detail: &str, from: &str| LinkItem {
+            kind,
+            label: label.into(),
+            detail: detail.into(),
+            url: "https://example.com".into(),
+            from: from.into(),
+            at: now,
+        };
+        let mut list = ratatui::widgets::ListState::default();
+        list.select(Some(1));
+        ui.links = Some(Links::new(
+            vec![
+                item(LinkKind::Image, "Image", "image", "You"),
+                item(LinkKind::Link, "the PR", "github.com", "Robin Kline"),
+                item(
+                    LinkKind::File,
+                    "Quarterly numbers with a very long name.xlsx",
+                    "file",
+                    "Robin Kline",
+                ),
+            ],
+            Focus::Messages,
+        ));
+        ui.focus = Focus::Links;
+        let shown = screen(&mut ui, 100, 16);
+        assert!(
+            shown.contains("See the PR (github.com) and https://example.com/x"),
+            "{shown}"
+        );
+        assert!(shown.contains("Links, files and images"), "{shown}");
+        assert!(shown.contains("the PR  github.com"), "{shown}");
+        assert!(shown.contains("Robin Kline"), "{shown}");
+        assert!(shown.contains("Esc close"), "{shown}");
+        assert!(shown.contains("…  file  Robin Kline"), "{shown}");
+
+        ui.links = Some(Links::new(Vec::new(), Focus::Messages));
+        assert!(screen(&mut ui, 100, 16).contains("Nothing to open in the messages loaded."));
     }
 
     fn robin() -> Sender {
@@ -1282,7 +1732,7 @@ mod tests {
             message("2", robin(), day + 60_000, "<p>second</p><p>more</p>"),
             message("3", Sender::System, day + 120_000, ""),
         ];
-        let (lines, starts) = render_messages(&messages, 60, Some("2"));
+        let (lines, starts, _) = render_messages(&messages, 60, Some("2"));
         let lines = text(&lines);
         let starts: Vec<(&str, usize)> = starts.iter().map(|(id, l)| (id.as_str(), *l)).collect();
         assert_eq!(starts, [("1", 1), ("2", 3), ("3", 6)], "{lines:#?}");
@@ -1291,7 +1741,7 @@ mod tests {
         assert_eq!(lines[4], "     ▎ more");
 
         // A message with a header gets the bar beside its time.
-        let (lines, _) = render_messages(&messages, 60, Some("1"));
+        let (lines, _, _) = render_messages(&messages, 60, Some("1"));
         let lines = text(&lines);
         assert_eq!(lines[1], "12:00▎ Robin Kline");
         assert_eq!(lines[2], "     ▎ first");
@@ -1303,7 +1753,7 @@ mod tests {
         let html = r#"<p><at id="0">Megan</at> and <at id="1">Kim</at></p>"#;
         let mut m = message("1", robin(), 0, html);
         m.mentions_you = vec![0];
-        let (lines, _) = render_messages(&[m], 60, None);
+        let (lines, _, _) = render_messages(&[m], 60, None);
         let body = &lines[2];
         let style_of = |text: &str| {
             body.spans

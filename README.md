@@ -5,7 +5,7 @@ Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
 
 Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
-mark unread, key bindings and an Arch package (M4).
+mark unread, key bindings, links and an Arch package (M4).
 
 ## Try it
 
@@ -58,6 +58,7 @@ mark unread, key bindings and an Arch package (M4).
    | i | Write | Write | |
    | u | Mark read or unread | Mark unread, back to the list | |
    | / | Search | Search | |
+   | o | Links, files and images in the open chat | Same | |
    | Tab | Write | Write | Scroll with j/k |
    | Esc / ← / h | | Back to the chat list | Back to the chat list (Esc) |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
@@ -82,8 +83,20 @@ mark unread, key bindings and an Arch package (M4).
    in its chat with a bar beside it, Esc goes back to the results and Esc
    again closes the search.
 
+   Links name their site after them, dimmed, unless their text already does:
+   "the PR (github.com)". In terminals that support OSC 8 hyperlinks, links
+   and shared files can be clicked; foot (Ctrl+Shift+O) and kitty also let
+   you pick one with the keyboard, and herdr and tmux 3.4+ pass them on.
+   Anywhere, `o` lists the links, files and images in the open chat, newest
+   first, and Enter opens one: web pages and shared files in your browser.
+   Images in messages need your sign-in, so comrade downloads them first and
+   opens them with `xdg-open`; they're kept in `~/.cache/comrade/images/`
+   for 30 days. comrade opens only web and email links, and only PNG, JPEG,
+   GIF, WebP and BMP images.
+
 Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
-log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more).
+log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more),
+images you opened in `~/.cache/comrade/images/`.
 The refresh token is kept in the Secret Service keyring, or in
 `~/.local/state/comrade/refresh-token` (mode 0600) when no keyring is running.
 
@@ -101,9 +114,9 @@ It installs `/usr/bin/comrade`, with this README in `/usr/share/doc/comrade/`.
 Run `makepkg -si` again after new commits to update. Then set comrade up as
 in [Try it](#try-it), and Tailscale as in [Live updates](#live-updates).
 Optional packages: `tailscale` for live updates, a Secret Service such as
-`gnome-keyring` or `keepassxc` to keep the sign-in in a keyring, and a
+`gnome-keyring` or `keepassxc` to keep the sign-in in a keyring, a
 notification daemon (`mako`, `dunst`, or your desktop's own) for desktop
-notifications.
+notifications, and `xdg-utils` to open images from messages.
 
 ## Keys
 
@@ -129,6 +142,7 @@ back = ["esc", "left", "h"]          # from the messages to the chat list
 write = ["i", "tab", "shift+tab"]
 mark_unread = ["u"]
 find = ["/"]                         # open the search
+open_link = ["o"]                    # list the open chat's links, files and images
 
 [keys.compose]          # while writing
 send = ["enter"]
@@ -144,6 +158,12 @@ down = ["down", "ctrl+n"]
 show = ["enter"]
 close = ["esc"]
 messages = ["tab"]
+
+[keys.links]            # the list of links, files and images
+up = ["up", "k", "ctrl+p"]
+down = ["down", "j", "ctrl+n"]
+open = ["enter", "o"]
+close = ["esc", "q"]
 ```
 
 Keys are written like `"q"`, `"G"` (Shift is the capital), `"/"`, `"ctrl+r"`,
