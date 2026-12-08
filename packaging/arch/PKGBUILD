@@ -5,7 +5,7 @@
 #   COMRADE_GIT=git+https://example.com/comrade.git makepkg -si
 
 pkgname=comrade-git
-pkgver=0.1.0.r12.g9a9b3df
+pkgver=0.1.0.r13.g5612ed1
 pkgrel=1
 pkgdesc='Microsoft Teams chats in the terminal, on the Microsoft Graph API'
 arch=('x86_64' 'aarch64')
@@ -20,9 +20,9 @@ optdepends=(
 )
 provides=('comrade')
 conflicts=('comrade')
-# makepkg's LTO puts GCC bytecode into the bundled SQLite and aws-lc
-# objects, which rust-lld can't link.
-options=('!lto')
+# !lto: makepkg's LTO puts GCC bytecode into the bundled SQLite and aws-lc
+# objects, which rust-lld can't link. !debug: no comrade-git-debug package.
+options=('!lto' '!debug')
 source=("comrade::${COMRADE_GIT:-git+file://$(realpath "${startdir:-$PWD}/../..")}")
 sha256sums=('SKIP')
 
@@ -50,7 +50,8 @@ check() {
   cd comrade
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo test --frozen --workspace
+  # --release reuses what build() compiled instead of compiling it all again.
+  cargo test --frozen --release --workspace
 }
 
 package() {
