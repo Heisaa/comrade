@@ -1,0 +1,83 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#chats(lastMessagePreview())",
+  "@odata.count": 4,
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime%20desc&$top=4&$skiptoken=eyJDb250aW51YXRpb25Ub2tlbiI6IjEyMyJ9",
+  "value": [
+    {
+      "id": "19:8b081ef6-4792-4def-b2c9-c363a1bf41d5_48d31887-5fad-4d73-a9f5-3c356e68a038@unq.gbl.spaces",
+      "topic": null,
+      "createdDateTime": "2020-12-04T23:10:28.51Z",
+      "lastUpdatedDateTime": "2020-12-04T23:10:28.51Z",
+      "chatType": "oneOnOne",
+      "webUrl": "https://teams.microsoft.com/l/chat/19%3A8b081ef6-4792-4def-b2c9-c363a1bf41d5_48d31887-5fad-4d73-a9f5-3c356e68a038%40unq.gbl.spaces/0?tenantId=2432b57b-0abd-43db-aa7b-16eadd115d34",
+      "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34",
+      "isHiddenForAllMembers": false,
+      "onlineMeetingInfo": null,
+      "viewpoint": {
+        "isHidden": false,
+        "lastMessageReadDateTime": "2021-03-01T18:19:52.105Z"
+      },
+      "lastMessagePreview@odata.context": "https://graph.microsoft.com/v1.0/$metadata#chats('19%3A8b081ef6-4792-4def-b2c9-c363a1bf41d5_48d31887-5fad-4d73-a9f5-3c356e68a038%40unq.gbl.spaces')/lastMessagePreview/$entity",
+      "lastMessagePreview": {
+        "id": "1614622812000",
+        "createdDateTime": "2021-03-01T18:20:12Z",
+        "isDeleted": false,
+        "messageType": "message",
+        "eventDetail": null,
+        "body": { "contentType": "html", "content": "<p>Sounds good, see you then</p>" },
+        "from": {
+          "application": null,
+          "device": null,
+          "user": {
+            "@odata.type": "#microsoft.graph.teamworkUserIdentity",
+            "id": "8b081ef6-4792-4def-b2c9-c363a1bf41d5",
+            "displayName": "Robin Kline",
+            "userIdentityType": "aadUser",
+            "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34"
+          }
+        }
+      }
+    },
+    {
+      "id": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "topic": "Release planning",
+      "createdDateTime": "2020-12-03T19:41:07.054Z",
+      "lastUpdatedDateTime": "2020-12-08T23:53:11.012Z",
+      "chatType": "group",
+      "webUrl": "https://teams.microsoft.com/l/chat/19%3A561082c0f3f847a58069deb8eb300807%40thread.v2/0?tenantId=2432b57b-0abd-43db-aa7b-16eadd115d34",
+      "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34",
+      "chatViewpoint": {
+        "isHidden": false,
+        "lastMessageReadDateTime": "2021-03-01T09:00:00Z"
+      },
+      "lastMessagePreview": {
+        "id": "1614590000123",
+        "createdDateTime": "2021-03-01T09:13:20.123Z",
+        "isDeleted": false,
+        "messageType": "systemEventMessage",
+        "eventDetail": {
+          "@odata.type": "#microsoft.graph.membersAddedEventMessageDetail",
+          "visibleHistoryStartDateTime": "0001-01-01T00:00:00Z"
+        },
+        "body": { "contentType": "html", "content": "<systemEventMessage/>" },
+        "from": null
+      }
+    },
+    {
+      "id": "19:meeting_MjdhNjM4YzUtYzExZi00OTFkLTkzZTAtNTVlNmZmMDhkNGU2@thread.v2",
+      "topic": "Weekly sync",
+      "createdDateTime": "2021-02-01T10:00:00Z",
+      "lastUpdatedDateTime": "2021-02-01T10:00:00Z",
+      "chatType": "meeting",
+      "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34",
+      "viewpoint": null,
+      "lastMessagePreview": null
+    },
+    {
+      "id": "19:aabbccddeeff00112233445566778899@thread.v2",
+      "topic": null,
+      "chatType": "unknownFutureValue",
+      "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34"
+    }
+  ]
+}

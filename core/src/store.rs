@@ -1,0 +1,972 @@
+//! The SQLite cache: chats, members and messages, with a full-text index.
+//!
+//! `rusqlite` blocks, so the connection lives on its own thread and async
+//! code reaches it through [`Store::call`]. The functions below take a
+//! `&Connection` and run on that thread; they are plain functions so tests
+//! can call them directly.
+//!
+//! Rules that keep the search index right:
+//! - Messages are written with `INSERT … ON CONFLICT DO UPDATE`, never
+//!   `INSERT OR REPLACE`, which gives the row a new `pk` and skips the
+//!   delete trigger.
+//! - `messages.pk` is an explicit `INTEGER PRIMARY KEY`, so `VACUUM` can't
+//!   renumber the rows the index points at.
+
+use std::path::Path;
+use std::sync::mpsc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::graph::models::{Chat, ChatMessage, ChatType, ConversationMember, Sender};
+use crate::timestamp::{parse_ms, parse_opt_ms};
+use crate::{Error, Result};
+
+/// Marks the start and end of a match in [`SearchHit::snippet`]
+/// (Unicode private-use characters, which never occur in messages).
+pub const HIGHLIGHT_START: char = '\u{E000}';
+pub const HIGHLIGHT_END: char = '\u{E001}';
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE chats (
+  id TEXT PRIMARY KEY,
+  chat_type TEXT NOT NULL,          -- oneOnOne | group | meeting | unknown
+  topic TEXT,
+  last_message_at INTEGER,          -- epoch ms, from lastMessagePreview
+  last_read_at INTEGER,             -- epoch ms, from viewpoint.lastMessageReadDateTime
+  msg_cursor INTEGER                -- epoch ms, highest lastModifiedDateTime stored
+);
+CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT, email TEXT);
+CREATE TABLE members (chat_id TEXT, user_id TEXT, PRIMARY KEY (chat_id, user_id));
+CREATE TABLE messages (
+  pk INTEGER PRIMARY KEY,           -- stable rowid for the FTS index
+  chat_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  message_type TEXT NOT NULL,       -- message | systemEventMessage | ...
+  from_kind TEXT,                   -- user | application | NULL for system events
+  from_id TEXT,
+  from_name TEXT,
+  created_at INTEGER NOT NULL,      -- epoch ms
+  modified_at INTEGER NOT NULL,     -- epoch ms
+  deleted_at INTEGER,               -- epoch ms
+  reply_to_id TEXT,
+  body_html TEXT,
+  body_text TEXT,
+  attachments TEXT,                 -- JSON array of AttachmentRow
+  event_detail TEXT,                -- JSON, system events only
+  UNIQUE (chat_id, id)
+);
+CREATE INDEX messages_by_time ON messages (chat_id, created_at);
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+  body_text, content='messages', content_rowid='pk'
+);
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, body_text) VALUES (new.pk, new.body_text);
+END;
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body_text)
+    VALUES ('delete', old.pk, old.body_text);
+END;
+CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body_text)
+    VALUES ('delete', old.pk, old.body_text);
+  INSERT INTO messages_fts(rowid, body_text) VALUES (new.pk, new.body_text);
+END;
+CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);  -- my user id, tenant id, ...
+"#;
+
+/// Schema migrations; `PRAGMA user_version` is the number applied.
+const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Handle to the cache thread. Cheap to clone; the thread stops when the
+/// last handle is dropped.
+#[derive(Clone)]
+pub struct Store {
+    tx: mpsc::Sender<Job>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::start(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::start(Connection::open_in_memory()?)
+    }
+
+    fn start(mut conn: Connection) -> Result<Self> {
+        prepare(&mut conn)?;
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("comrade-store".into())
+            .spawn(move || {
+                for job in rx {
+                    job(&mut conn);
+                }
+            })?;
+        Ok(Self { tx })
+    }
+
+    /// Run `f` on the cache thread.
+    pub async fn call<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(Box::new(move |conn| {
+                let _ = tx.send(f(conn));
+            }))
+            .map_err(|_| Error::StoreClosed)?;
+        rx.await.map_err(|_| Error::StoreClosed)?
+    }
+}
+
+/// Settings and migrations for a fresh connection.
+pub fn prepare(conn: &mut Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // WAL keeps readers and the writer out of each other's way; in-memory
+    // databases ignore it.
+    let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    migrate(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let applied: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let applied = usize::try_from(applied).unwrap_or(usize::MAX);
+    if applied > MIGRATIONS.len() {
+        return Err(Error::Config(format!(
+            "the cache was written by a newer comrade (schema {applied}); delete it to start over"
+        )));
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)?;
+        tx.commit()?;
+        tracing::info!(version = i + 1, "applied cache schema migration");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- rows
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatRow {
+    pub id: String,
+    pub chat_type: ChatType,
+    pub topic: Option<String>,
+    pub last_message_at: Option<i64>,
+    pub last_read_at: Option<i64>,
+}
+
+impl ChatRow {
+    pub fn from_graph(chat: &Chat) -> Result<Self> {
+        Ok(Self {
+            id: chat.id.clone(),
+            chat_type: chat.chat_type,
+            topic: chat.topic.clone().filter(|t| !t.is_empty()),
+            last_message_at: parse_opt_ms(
+                chat.last_message_preview
+                    .as_ref()
+                    .and_then(|p| p.created_date_time.as_deref()),
+            )?,
+            last_read_at: parse_opt_ms(
+                chat.viewpoint
+                    .as_ref()
+                    .and_then(|v| v.last_message_read_date_time.as_deref()),
+            )?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+}
+
+impl MemberRow {
+    /// `None` for members that aren't Entra users (guests from other
+    /// systems, bots).
+    pub fn from_graph(member: &ConversationMember) -> Option<Self> {
+        Some(Self {
+            user_id: member.user_id.clone()?,
+            display_name: member.display_name.clone(),
+            email: member.email.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRow {
+    pub kind: AttachmentKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    /// A file shared from OneDrive or SharePoint.
+    File,
+    /// An Adaptive Card or other card from a bot.
+    Card,
+    /// The quoted message in a reply.
+    Quote,
+    Other,
+}
+
+impl AttachmentRow {
+    fn from_graph(a: &crate::graph::models::Attachment) -> Self {
+        let content_type = a.content_type.as_deref().unwrap_or("");
+        let kind = if content_type == "reference" {
+            AttachmentKind::File
+        } else if content_type.starts_with("application/vnd.microsoft.card") {
+            AttachmentKind::Card
+        } else if content_type == "messageReference" {
+            AttachmentKind::Quote
+        } else {
+            AttachmentKind::Other
+        };
+        Self {
+            kind,
+            name: a.name.clone(),
+            url: a.content_url.clone(),
+        }
+    }
+
+    /// `[file: report.pdf]`, `[card]`; `None` for quotes, which the body
+    /// already shows.
+    pub fn placeholder(&self) -> Option<String> {
+        match (self.kind, &self.name) {
+            (AttachmentKind::File, Some(name)) => Some(format!("[file: {name}]")),
+            (AttachmentKind::File, None) => Some("[file]".into()),
+            (AttachmentKind::Card, _) => Some("[card]".into()),
+            (AttachmentKind::Quote, _) => None,
+            (AttachmentKind::Other, _) => Some("[attachment]".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRow {
+    pub chat_id: String,
+    pub id: String,
+    pub message_type: String,
+    pub sender: Sender,
+    pub created_at: i64,
+    pub modified_at: i64,
+    pub deleted_at: Option<i64>,
+    pub reply_to_id: Option<String>,
+    /// Always HTML; plain-text bodies are escaped on the way in.
+    pub body_html: String,
+    /// Plain text for search, with attachment placeholders.
+    pub body_text: String,
+    pub attachments: Vec<AttachmentRow>,
+    pub event_detail: Option<String>,
+}
+
+impl MessageRow {
+    pub fn from_graph(chat_id: &str, m: &ChatMessage) -> Result<Self> {
+        let created_at = parse_ms(&m.created_date_time)?;
+        let modified_at = parse_opt_ms(m.last_modified_date_time.as_deref())?.unwrap_or(created_at);
+        let deleted_at = parse_opt_ms(m.deleted_date_time.as_deref())?;
+        let (body_html, body_text, attachments) = if deleted_at.is_some() {
+            (String::new(), String::new(), Vec::new())
+        } else {
+            let attachments: Vec<AttachmentRow> = m
+                .attachments
+                .iter()
+                .map(AttachmentRow::from_graph)
+                .collect();
+            let (html, mut text) = match &m.body {
+                Some(body) if body.is_html() => {
+                    let html = body.content.clone().unwrap_or_default();
+                    let text = html_to_text(&html);
+                    (html, text)
+                }
+                Some(body) => {
+                    let text = body.content.clone().unwrap_or_default();
+                    (text_to_html(&text), text)
+                }
+                None => (String::new(), String::new()),
+            };
+            for placeholder in attachments.iter().filter_map(AttachmentRow::placeholder) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&placeholder);
+            }
+            (html, text, attachments)
+        };
+        Ok(Self {
+            chat_id: chat_id.to_owned(),
+            id: m.id.clone(),
+            message_type: m.message_type.clone(),
+            sender: m.sender(),
+            created_at,
+            modified_at,
+            deleted_at,
+            reply_to_id: m.reply_to_id.clone(),
+            body_html,
+            body_text,
+            attachments,
+            event_detail: m
+                .event_detail
+                .as_ref()
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string()),
+        })
+    }
+
+    fn from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let kind: Option<String> = r.get("from_kind")?;
+        let (id, name) = (r.get("from_id")?, r.get("from_name")?);
+        let sender = match kind.as_deref() {
+            Some("user") => Sender::User { id, name },
+            Some("application") => Sender::Application { id, name },
+            _ => Sender::System,
+        };
+        let attachments: Option<String> = r.get("attachments")?;
+        Ok(Self {
+            chat_id: r.get("chat_id")?,
+            id: r.get("id")?,
+            message_type: r.get("message_type")?,
+            sender,
+            created_at: r.get("created_at")?,
+            modified_at: r.get("modified_at")?,
+            deleted_at: r.get("deleted_at")?,
+            reply_to_id: r.get("reply_to_id")?,
+            body_html: r.get::<_, Option<String>>("body_html")?.unwrap_or_default(),
+            body_text: r.get::<_, Option<String>>("body_text")?.unwrap_or_default(),
+            attachments: attachments
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            event_detail: r.get("event_detail")?,
+        })
+    }
+}
+
+/// Plain text of a message body, for search and notifications.
+pub fn html_to_text(html: &str) -> String {
+    let text = html2text::config::plain_no_decorate()
+        .string_from_read(html.as_bytes(), 10_000)
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.join("\n").trim().to_owned()
+}
+
+fn text_to_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+
+// ---------------------------------------------------------------- queries
+
+pub fn kv_get(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn kv_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Insert or update a chat. Keeps the stored message cursor, and keeps
+/// stored timestamps when the new row has none.
+pub fn upsert_chat(conn: &Connection, chat: &ChatRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO chats (id, chat_type, topic, last_message_at, last_read_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (id) DO UPDATE SET
+           chat_type = excluded.chat_type,
+           topic = excluded.topic,
+           last_message_at = COALESCE(excluded.last_message_at, chats.last_message_at),
+           last_read_at = COALESCE(excluded.last_read_at, chats.last_read_at)",
+        params![
+            chat.id,
+            chat.chat_type.as_str(),
+            chat.topic,
+            chat.last_message_at,
+            chat.last_read_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// All chats, most recent message first; chats without messages last.
+pub fn chats(conn: &Connection) -> Result<Vec<ChatRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, chat_type, topic, last_message_at, last_read_at FROM chats
+         ORDER BY last_message_at IS NULL, last_message_at DESC, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChatRow {
+            id: r.get(0)?,
+            chat_type: ChatType::from_db(&r.get::<_, String>(1)?),
+            topic: r.get(2)?,
+            last_message_at: r.get(3)?,
+            last_read_at: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn chat_exists(conn: &Connection, chat_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM chats WHERE id = ?1", [chat_id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// The highest `lastModifiedDateTime` stored for a chat.
+pub fn chat_cursor(conn: &Connection, chat_id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT msg_cursor FROM chats WHERE id = ?1",
+            [chat_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Replace a chat's member list, and update the users' names.
+pub fn set_members(conn: &mut Connection, chat_id: &str, members: &[MemberRow]) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM members WHERE chat_id = ?1", [chat_id])?;
+    for m in members {
+        tx.execute(
+            "INSERT INTO users (id, display_name, email) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET
+               display_name = COALESCE(excluded.display_name, users.display_name),
+               email = COALESCE(excluded.email, users.email)",
+            params![m.user_id, m.display_name, m.email],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO members (chat_id, user_id) VALUES (?1, ?2)",
+            params![chat_id, m.user_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn members(conn: &Connection, chat_id: &str) -> Result<Vec<MemberRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.display_name, u.email FROM members m JOIN users u ON u.id = m.user_id
+         WHERE m.chat_id = ?1 ORDER BY u.display_name",
+    )?;
+    let rows = stmt.query_map([chat_id], |r| {
+        Ok(MemberRow {
+            user_id: r.get(0)?,
+            display_name: r.get(1)?,
+            email: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Store messages in one transaction, and move each chat's cursor up to
+/// the newest `modified_at` seen. A row never goes back to an older
+/// version of the message.
+pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO messages (chat_id, id, message_type, from_kind, from_id, from_name,
+                                   created_at, modified_at, deleted_at, reply_to_id,
+                                   body_html, body_text, attachments, event_detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT (chat_id, id) DO UPDATE SET
+               message_type = excluded.message_type,
+               from_kind = excluded.from_kind,
+               from_id = excluded.from_id,
+               from_name = excluded.from_name,
+               created_at = excluded.created_at,
+               modified_at = excluded.modified_at,
+               deleted_at = excluded.deleted_at,
+               reply_to_id = excluded.reply_to_id,
+               body_html = excluded.body_html,
+               body_text = excluded.body_text,
+               attachments = excluded.attachments,
+               event_detail = excluded.event_detail
+             WHERE excluded.modified_at >= messages.modified_at",
+        )?;
+        let mut cursor = tx.prepare_cached(
+            "UPDATE chats SET msg_cursor = MAX(COALESCE(msg_cursor, ?2), ?2) WHERE id = ?1",
+        )?;
+        for m in messages {
+            let attachments = (!m.attachments.is_empty())
+                .then(|| serde_json::to_string(&m.attachments).expect("attachments serialize"));
+            upsert.execute(params![
+                m.chat_id,
+                m.id,
+                m.message_type,
+                m.sender.kind(),
+                m.sender.id(),
+                m.sender.name(),
+                m.created_at,
+                m.modified_at,
+                m.deleted_at,
+                m.reply_to_id,
+                m.body_html,
+                m.body_text,
+                attachments,
+                m.event_detail,
+            ])?;
+            cursor.execute(params![m.chat_id, m.modified_at])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Up to `limit` messages created before `before` (or the newest ones),
+/// oldest first, ready to draw.
+pub fn messages_before(
+    conn: &Connection,
+    chat_id: &str,
+    before: Option<i64>,
+    limit: u32,
+) -> Result<Vec<MessageRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT * FROM (
+           SELECT * FROM messages WHERE chat_id = ?1 AND created_at < ?2
+           ORDER BY created_at DESC, id DESC LIMIT ?3
+         ) ORDER BY created_at, id",
+    )?;
+    let rows = stmt.query_map(
+        params![chat_id, before.unwrap_or(i64::MAX), limit],
+        MessageRow::from_sql,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub chat_id: String,
+    pub message_id: String,
+    pub created_at: i64,
+    pub from_name: Option<String>,
+    /// Text around the match, with matches between [`HIGHLIGHT_START`] and
+    /// [`HIGHLIGHT_END`].
+    pub snippet: String,
+}
+
+/// Full-text search over cached messages, best match first. Every word
+/// must match, each as a prefix.
+pub fn search(conn: &Connection, query: &str, limit: u32) -> Result<Vec<SearchHit>> {
+    let Some(fts) = fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.chat_id, m.id, m.created_at, m.from_name,
+                snippet(messages_fts, 0, ?3, ?4, '…', 12)
+         FROM messages_fts JOIN messages m ON m.pk = messages_fts.rowid
+         WHERE messages_fts MATCH ?1 AND m.deleted_at IS NULL
+         ORDER BY bm25(messages_fts), m.created_at DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            fts,
+            limit,
+            HIGHLIGHT_START.to_string(),
+            HIGHLIGHT_END.to_string()
+        ],
+        |r| {
+            Ok(SearchHit {
+                chat_id: r.get(0)?,
+                message_id: r.get(1)?,
+                created_at: r.get(2)?,
+                from_name: r.get(3)?,
+                snippet: r.get(4)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Turn what the user typed into an FTS5 query: each word quoted (so
+/// `AND`, `NEAR`, `*` and quotes are plain text) and matched as a prefix.
+pub fn fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::models::Page;
+
+    fn conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        prepare(&mut c).unwrap();
+        c
+    }
+
+    fn fixture_messages() -> Vec<ChatMessage> {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/messages.json"
+        ))
+        .unwrap();
+        serde_json::from_str::<Page<ChatMessage>>(&text)
+            .unwrap()
+            .value
+    }
+
+    fn chat(id: &str) -> ChatRow {
+        ChatRow {
+            id: id.into(),
+            chat_type: ChatType::Group,
+            topic: None,
+            last_message_at: None,
+            last_read_at: None,
+        }
+    }
+
+    fn msg(chat_id: &str, id: &str, created: i64, modified: i64, text: &str) -> MessageRow {
+        MessageRow {
+            chat_id: chat_id.into(),
+            id: id.into(),
+            message_type: "message".into(),
+            sender: Sender::User {
+                id: Some("u1".into()),
+                name: Some("Robin".into()),
+            },
+            created_at: created,
+            modified_at: modified,
+            deleted_at: None,
+            reply_to_id: None,
+            body_html: format!("<p>{text}</p>"),
+            body_text: text.into(),
+            attachments: Vec::new(),
+            event_detail: None,
+        }
+    }
+
+    fn hits(c: &Connection, q: &str) -> Vec<String> {
+        search(c, q, 50)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.message_id)
+            .collect()
+    }
+
+    fn pk(c: &Connection, id: &str) -> i64 {
+        c.query_row("SELECT pk FROM messages WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn integrity_check(c: &Connection) {
+        c.execute(
+            "INSERT INTO messages_fts(messages_fts) VALUES ('integrity-check')",
+            [],
+        )
+        .expect("search index matches the messages table");
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let mut c = Connection::open(&path).unwrap();
+        prepare(&mut c).unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn refuses_a_newer_schema() {
+        let mut c = conn();
+        c.pragma_update(None, "user_version", 99).unwrap();
+        assert!(prepare(&mut c).is_err());
+    }
+
+    #[test]
+    fn graph_messages_to_rows() {
+        let rows: Vec<MessageRow> = fixture_messages()
+            .iter()
+            .map(|m| MessageRow::from_graph("19:c@thread.v2", m).unwrap())
+            .collect();
+
+        let first = &rows[0];
+        assert_eq!(first.created_at, 1_614_618_259_349);
+        assert_eq!(first.modified_at, 1_614_618_302_000);
+        assert!(
+            first
+                .body_text
+                .contains("Megan Bowen the build is green again"),
+            "{:?}",
+            first.body_text
+        );
+        assert!(first.body_text.contains("cargo test --workspace"));
+        assert!(!first.body_text.contains('<'));
+
+        assert_eq!(rows[1].sender, Sender::System);
+        assert!(
+            rows[1]
+                .event_detail
+                .as_deref()
+                .unwrap()
+                .contains("membersAddedEventMessageDetail")
+        );
+
+        assert_eq!(rows[2].sender.kind(), Some("application"));
+        assert_eq!(rows[2].attachments[0].kind, AttachmentKind::Card);
+        assert_eq!(rows[2].body_text, "[card]");
+
+        assert_eq!(rows[3].deleted_at, Some(1_614_570_300_500));
+        assert_eq!(rows[3].body_text, "");
+
+        // Plain-text body: escaped into HTML, file name searchable.
+        assert_eq!(
+            rows[4].body_html,
+            "Quarterly numbers attached. a &lt; b &amp; c"
+        );
+        assert_eq!(
+            rows[4].body_text,
+            "Quarterly numbers attached. a < b & c\n[file: report.pdf]"
+        );
+    }
+
+    #[test]
+    fn graph_chats_to_rows() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/chats.json"
+        ))
+        .unwrap();
+        let page: Page<Chat> = serde_json::from_str(&text).unwrap();
+        let rows: Vec<ChatRow> = page
+            .value
+            .iter()
+            .map(|c| ChatRow::from_graph(c).unwrap())
+            .collect();
+        assert_eq!(rows[0].last_message_at, Some(1_614_622_812_000));
+        assert_eq!(rows[0].last_read_at, Some(1_614_622_792_105));
+        assert_eq!(rows[1].topic.as_deref(), Some("Release planning"));
+        assert_eq!(rows[2].last_message_at, None);
+
+        let c = conn();
+        for r in &rows {
+            upsert_chat(&c, r).unwrap();
+        }
+        let listed: Vec<String> = chats(&c).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(listed[0], rows[0].id, "newest first");
+        assert_eq!(listed[1], rows[1].id);
+    }
+
+    #[test]
+    fn upsert_chat_keeps_cursor_and_known_times() {
+        let mut c = conn();
+        let mut row = chat("19:a@thread.v2");
+        row.last_message_at = Some(100);
+        upsert_chat(&c, &row).unwrap();
+        upsert_messages(&mut c, &[msg("19:a@thread.v2", "1", 1, 50, "x")]).unwrap();
+        row.last_message_at = None;
+        row.topic = Some("Renamed".into());
+        upsert_chat(&c, &row).unwrap();
+        let stored = &chats(&c).unwrap()[0];
+        assert_eq!(stored.last_message_at, Some(100));
+        assert_eq!(stored.topic.as_deref(), Some("Renamed"));
+        assert_eq!(chat_cursor(&c, "19:a@thread.v2").unwrap(), Some(50));
+    }
+
+    #[test]
+    fn cursor_only_moves_forward() {
+        let mut c = conn();
+        upsert_chat(&c, &chat("c")).unwrap();
+        assert_eq!(chat_cursor(&c, "c").unwrap(), None);
+        upsert_messages(
+            &mut c,
+            &[msg("c", "1", 1, 500, "a"), msg("c", "2", 2, 300, "b")],
+        )
+        .unwrap();
+        assert_eq!(chat_cursor(&c, "c").unwrap(), Some(500));
+        // Scroll-back brings in old messages; the cursor stays.
+        upsert_messages(&mut c, &[msg("c", "0", 0, 10, "old")]).unwrap();
+        assert_eq!(chat_cursor(&c, "c").unwrap(), Some(500));
+    }
+
+    #[test]
+    fn older_copy_never_overwrites_newer() {
+        let mut c = conn();
+        upsert_messages(&mut c, &[msg("c", "1", 1, 200, "edited")]).unwrap();
+        upsert_messages(&mut c, &[msg("c", "1", 1, 100, "original")]).unwrap();
+        assert_eq!(
+            messages_before(&c, "c", None, 10).unwrap()[0].body_text,
+            "edited"
+        );
+    }
+
+    #[test]
+    fn search_index_follows_edits_deletes_and_vacuum() {
+        let mut c = conn();
+        upsert_messages(
+            &mut c,
+            &[
+                msg("c", "1", 1, 1, "alpha beta"),
+                msg("c", "2", 2, 2, "gamma"),
+                msg("d", "3", 3, 3, "alpha"),
+            ],
+        )
+        .unwrap();
+        let mut alpha = hits(&c, "alpha");
+        alpha.sort();
+        assert_eq!(alpha, ["1", "3"]);
+        let pk_before = pk(&c, "1");
+
+        // Edit: same row, new text.
+        upsert_messages(&mut c, &[msg("c", "1", 1, 10, "delta")]).unwrap();
+        assert_eq!(pk(&c, "1"), pk_before, "upsert keeps the pk");
+        assert_eq!(hits(&c, "alpha"), ["3"]);
+        assert_eq!(hits(&c, "delta"), ["1"]);
+
+        // Soft delete, as Graph reports it.
+        let mut deleted = msg("c", "2", 2, 20, "");
+        deleted.deleted_at = Some(20);
+        upsert_messages(&mut c, &[deleted]).unwrap();
+        assert!(hits(&c, "gamma").is_empty());
+
+        // Hard delete fires the delete trigger.
+        c.execute("DELETE FROM messages WHERE id = '1'", [])
+            .unwrap();
+        assert!(hits(&c, "delta").is_empty());
+
+        // VACUUM keeps explicit pks, so the index still points at the right rows.
+        upsert_messages(&mut c, &[msg("c", "4", 4, 4, "epsilon")]).unwrap();
+        let pk4 = pk(&c, "4");
+        c.execute_batch("VACUUM").unwrap();
+        assert_eq!(pk(&c, "4"), pk4);
+        assert_eq!(hits(&c, "epsilon"), ["4"]);
+        assert_eq!(hits(&c, "alpha"), ["3"]);
+        integrity_check(&c);
+    }
+
+    #[test]
+    fn search_is_prefix_and_literal() {
+        let mut c = conn();
+        upsert_messages(
+            &mut c,
+            &[
+                msg("c", "1", 1, 1, "deployment finished"),
+                msg("c", "2", 2, 2, "say \"NEAR\" AND mean it"),
+                msg("c", "3", 3, 3, "Räksmörgås på fredag"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(hits(&c, "deploy"), ["1"]);
+        assert_eq!(hits(&c, "deploy finish"), ["1"]);
+        assert!(hits(&c, "deploy nothing").is_empty());
+        assert_eq!(hits(&c, "\"near\" AND"), ["2"]);
+        assert_eq!(hits(&c, "räksmörgås"), ["3"]);
+        assert!(hits(&c, "   ").is_empty());
+        let hit = &search(&c, "finish", 1).unwrap()[0];
+        assert_eq!(
+            hit.snippet,
+            format!("deployment {HIGHLIGHT_START}finished{HIGHLIGHT_END}")
+        );
+    }
+
+    #[test]
+    fn messages_page_is_oldest_first() {
+        let mut c = conn();
+        let rows: Vec<MessageRow> = (1..=5)
+            .map(|i| msg("c", &i.to_string(), i, i, "x"))
+            .collect();
+        upsert_messages(&mut c, &rows).unwrap();
+        let ids = |v: Vec<MessageRow>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(messages_before(&c, "c", None, 2).unwrap()), ["4", "5"]);
+        assert_eq!(
+            ids(messages_before(&c, "c", Some(4), 2).unwrap()),
+            ["2", "3"]
+        );
+        assert!(messages_before(&c, "other", None, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rows_round_trip() {
+        let mut c = conn();
+        let rows: Vec<MessageRow> = fixture_messages()
+            .iter()
+            .map(|m| MessageRow::from_graph("19:c@thread.v2", m).unwrap())
+            .collect();
+        upsert_messages(&mut c, &rows).unwrap();
+        let mut back = messages_before(&c, "19:c@thread.v2", None, 50).unwrap();
+        back.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+        assert_eq!(back, rows);
+        integrity_check(&c);
+    }
+
+    #[test]
+    fn members_and_users() {
+        let mut c = conn();
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/members.json"
+        ))
+        .unwrap();
+        let page: Page<ConversationMember> = serde_json::from_str(&text).unwrap();
+        let rows: Vec<MemberRow> = page
+            .value
+            .iter()
+            .filter_map(MemberRow::from_graph)
+            .collect();
+        set_members(&mut c, "c", &rows).unwrap();
+        set_members(&mut c, "c", &rows[..1]).unwrap();
+        let names: Vec<_> = members(&c, "c")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.display_name.unwrap())
+            .collect();
+        assert_eq!(names, ["Megan Bowen"]);
+    }
+
+    #[test]
+    fn kv() {
+        let c = conn();
+        assert_eq!(kv_get(&c, "me").unwrap(), None);
+        kv_set(&c, "me", "u1").unwrap();
+        kv_set(&c, "me", "u2").unwrap();
+        assert_eq!(kv_get(&c, "me").unwrap().as_deref(), Some("u2"));
+    }
+
+    #[tokio::test]
+    async fn store_thread() {
+        let store = Store::open_in_memory().unwrap();
+        store.call(|c| kv_set(c, "k", "v")).await.unwrap();
+        let v = store.call(|c| kv_get(c, "k")).await.unwrap();
+        assert_eq!(v.as_deref(), Some("v"));
+        let clone = store.clone();
+        drop(store);
+        assert_eq!(
+            clone.call(|c| kv_get(c, "k")).await.unwrap().as_deref(),
+            Some("v")
+        );
+    }
+}

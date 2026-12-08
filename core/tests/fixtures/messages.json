@@ -1,0 +1,155 @@
+{
+  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#chats('19%3A561082c0f3f847a58069deb8eb300807%40thread.v2')/messages",
+  "@odata.count": 5,
+  "@odata.nextLink": "https://graph.microsoft.com/v1.0/chats/19:561082c0f3f847a58069deb8eb300807@thread.v2/messages?$top=5&$skiptoken=M2UyOTAzZWU",
+  "value": [
+    {
+      "id": "1614618259349",
+      "replyToId": null,
+      "etag": "1614618259349",
+      "messageType": "message",
+      "createdDateTime": "2021-03-01T17:04:19.349Z",
+      "lastModifiedDateTime": "2021-03-01T17:05:02Z",
+      "lastEditedDateTime": "2021-03-01T17:05:02Z",
+      "deletedDateTime": null,
+      "subject": null,
+      "summary": null,
+      "chatId": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "importance": "normal",
+      "locale": "en-us",
+      "webUrl": null,
+      "channelIdentity": null,
+      "policyViolation": null,
+      "eventDetail": null,
+      "from": {
+        "application": null,
+        "device": null,
+        "user": {
+          "@odata.type": "#microsoft.graph.teamworkUserIdentity",
+          "id": "8ea0e38b-efb3-4757-924a-5f94061cf8c2",
+          "displayName": "Robin Kline",
+          "userIdentityType": "aadUser",
+          "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34"
+        }
+      },
+      "body": {
+        "contentType": "html",
+        "content": "<div><div><at id=\"0\">Megan Bowen</at> the build is <strong>green</strong> again, see <a href=\"https://example.com/build/42\">build 42</a>.</div><pre><code>cargo test --workspace</code></pre></div>"
+      },
+      "attachments": [],
+      "mentions": [
+        {
+          "id": 0,
+          "mentionText": "Megan Bowen",
+          "mentioned": {
+            "application": null,
+            "device": null,
+            "conversation": null,
+            "user": {
+              "@odata.type": "#microsoft.graph.teamworkUserIdentity",
+              "id": "48d31887-5fad-4d73-a9f5-3c356e68a038",
+              "displayName": "Megan Bowen",
+              "userIdentityType": "aadUser",
+              "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34"
+            }
+          }
+        }
+      ],
+      "reactions": [],
+      "messageHistory": []
+    },
+    {
+      "id": "1614590000123",
+      "replyToId": null,
+      "messageType": "systemEventMessage",
+      "createdDateTime": "2021-03-01T09:13:20.123Z",
+      "lastModifiedDateTime": "2021-03-01T09:13:20.123Z",
+      "deletedDateTime": null,
+      "chatId": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "from": null,
+      "body": { "contentType": "html", "content": "<systemEventMessage/>" },
+      "attachments": [],
+      "mentions": [],
+      "eventDetail": {
+        "@odata.type": "#microsoft.graph.membersAddedEventMessageDetail",
+        "visibleHistoryStartDateTime": "0001-01-01T00:00:00Z",
+        "members": [{ "id": "48d31887-5fad-4d73-a9f5-3c356e68a038", "displayName": null, "userIdentityType": "aadUser", "tenantId": "2432b57b-0abd-43db-aa7b-16eadd115d34" }],
+        "initiator": { "application": null, "device": null, "user": { "id": "8ea0e38b-efb3-4757-924a-5f94061cf8c2", "displayName": null, "userIdentityType": "aadUser" } }
+      }
+    },
+    {
+      "id": "1614580000000",
+      "replyToId": null,
+      "messageType": "message",
+      "createdDateTime": "2021-03-01T06:26:40Z",
+      "lastModifiedDateTime": "2021-03-01T06:26:40Z",
+      "deletedDateTime": null,
+      "chatId": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "from": {
+        "application": {
+          "@odata.type": "#microsoft.graph.teamworkApplicationIdentity",
+          "id": "d9c1a5c3-5b5a-4d3f-9a8c-1e2f3a4b5c6d",
+          "displayName": "Workflows",
+          "applicationIdentityType": "bot"
+        },
+        "device": null,
+        "user": null
+      },
+      "body": { "contentType": "html", "content": "<attachment id=\"74d20c7f34aa4a7fb74e2b30004247c5\"></attachment>" },
+      "attachments": [
+        {
+          "id": "74d20c7f34aa4a7fb74e2b30004247c5",
+          "contentType": "application/vnd.microsoft.card.adaptive",
+          "contentUrl": null,
+          "content": "{\"type\":\"AdaptiveCard\",\"body\":[]}",
+          "name": null,
+          "thumbnailUrl": null
+        }
+      ],
+      "mentions": []
+    },
+    {
+      "id": "1614570000000",
+      "replyToId": null,
+      "messageType": "message",
+      "createdDateTime": "2021-03-01T03:40:00Z",
+      "lastModifiedDateTime": "2021-03-01T03:45:00.5Z",
+      "deletedDateTime": "2021-03-01T03:45:00.5Z",
+      "chatId": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "from": {
+        "application": null,
+        "device": null,
+        "user": { "id": "8ea0e38b-efb3-4757-924a-5f94061cf8c2", "displayName": "Robin Kline", "userIdentityType": "aadUser" }
+      },
+      "body": { "contentType": "html", "content": "" },
+      "attachments": [],
+      "mentions": []
+    },
+    {
+      "id": "1614560000000",
+      "replyToId": null,
+      "messageType": "message",
+      "createdDateTime": "2021-03-01T00:53:20Z",
+      "lastModifiedDateTime": "2021-03-01T00:53:20Z",
+      "deletedDateTime": null,
+      "chatId": "19:561082c0f3f847a58069deb8eb300807@thread.v2",
+      "from": {
+        "application": null,
+        "device": null,
+        "user": { "id": "48d31887-5fad-4d73-a9f5-3c356e68a038", "displayName": "Megan Bowen", "userIdentityType": "aadUser" }
+      },
+      "body": { "contentType": "text", "content": "Quarterly numbers attached. a < b & c" },
+      "attachments": [
+        {
+          "id": "153fa47d-18c9-4179-be08-9879815a9f90",
+          "contentType": "reference",
+          "contentUrl": "https://contoso.sharepoint.com/sites/test/Shared%20Documents/report.pdf",
+          "content": null,
+          "name": "report.pdf",
+          "thumbnailUrl": null
+        }
+      ],
+      "mentions": []
+    }
+  ]
+}

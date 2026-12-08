@@ -1,0 +1,19 @@
+[package]
+name = "comrade-tui"
+description = "Terminal UI for comrade, a Microsoft Teams chat client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "comrade"
+path = "src/main.rs"
+
+[dependencies]
+comrade-core.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
