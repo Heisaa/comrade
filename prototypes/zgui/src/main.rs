@@ -24,8 +24,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use comrade_proto::{
-    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb, Style, WINDOW,
-    autoscroll_position, chat_items, colors, message_items,
+    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb, Style,
+    autoscroll_position, chat_items, colors, frame_drawn, message_items, window_size,
 };
 use zgui::geom::{DevicePx, Point};
 use zgui::prelude::*;
@@ -49,9 +49,13 @@ fn main() {
     // to, but lives here: dropping it after the window closes deletes its
     // copy of the data.
     let core: Rc<RefCell<Option<Core>>> = Rc::default();
+    let (width, height) = options.window;
     let result = zgui::app()
         .with_title("comrade (zgui)")
-        .with_size(WINDOW.0 as f32, WINDOW.1 as f32)
+        // The app ID a window manager matches windows by.
+        .with_application_id("comrade-zgui")
+        .with_size(width as f32, height as f32)
+        .with_probe(Rc::new(FrameCounter))
         .with_stylesheet(style_sheet())
         .run({
             let core = core.clone();
@@ -61,6 +65,28 @@ fn main() {
     if let Err(e) = result {
         eprintln!("comrade-zgui: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Counts the frames that reached the screen, for measure.sh: zgui calls a
+/// probe at the end of every frame.
+struct FrameCounter;
+
+impl zgui::runtime::FrameProbe for FrameCounter {
+    fn frame_ended(&self, window: &zgui::runtime::Window) {
+        let presented = window.last_frame_report().is_some_and(|report| {
+            matches!(report.outcome, zgui::render::FrameOutcome::Presented(_))
+        });
+        if presented {
+            frame_drawn();
+        }
+        let surface = window.surface();
+        let size = surface.size();
+        window_size(
+            size.width.0.round() as u32,
+            size.height.0.round() as u32,
+            surface.scale_factor() as f32,
+        );
     }
 }
 

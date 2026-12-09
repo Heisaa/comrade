@@ -9,7 +9,9 @@ publish = false
 
 [dependencies]
 comrade-proto = { path = "../common" }
-slint = "=1.19.1"
+# unstable-winit-030 for the window's winit events, where the frames can be
+# counted (the software renderer has no rendering notifier).
+slint = { version = "=1.19.1", features = ["unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

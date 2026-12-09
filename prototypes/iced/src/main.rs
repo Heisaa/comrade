@@ -21,9 +21,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use comrade_proto::{
-    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb, WINDOW,
-    autoscroll_position, chat_items, colors, message_items,
+    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb,
+    autoscroll_position, chat_items, colors, frame_drawn, message_items, window_size,
 };
+use iced::advanced::widget::Tree;
+use iced::advanced::{Layout, Widget, layout, renderer};
 use iced::font::{Style as FontStyle, Weight};
 use iced::futures::channel::mpsc;
 use iced::theme::Palette;
@@ -32,7 +34,10 @@ use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Id, Text, button, column, container, lazy, rich_text, row, scrollable, span, text, text_input,
 };
-use iced::{Border, Center, Color, Element, Fill, Font, Padding, Subscription, Task, Theme};
+use iced::{
+    Border, Center, Color, Element, Fill, Font, Length, Padding, Rectangle, Size, Subscription,
+    Task, Theme, event, mouse, window,
+};
 
 const BOLD: Font = Font {
     weight: Weight::Bold,
@@ -42,9 +47,19 @@ const BOLD: Font = Font {
 fn main() -> iced::Result {
     let options = Options::from_args();
     use_desktop_fonts();
+    let (width, height) = options.window;
     iced::application(move || App::boot(&options), App::update, App::view)
         .title("comrade (iced)")
-        .window_size((WINDOW.0 as f32, WINDOW.1 as f32))
+        .window(iced::window::Settings {
+            size: iced::Size::new(width as f32, height as f32),
+            // The app ID a window manager matches windows by (Wayland's
+            // app_id, X11's WM_CLASS); iced sends none unless told.
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "comrade-iced".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .settings(iced::Settings {
             default_text_size: iced::Pixels(14.0),
             ..Default::default()
@@ -90,6 +105,10 @@ struct App {
     draft: String,
     /// When `--autoscroll` started: once the first messages were on screen.
     scrolling_since: Option<Instant>,
+    /// The window's size in logical pixels and its scale factor, for
+    /// measure.sh.
+    window: Size,
+    scale: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -102,6 +121,9 @@ enum Message {
     Draft(String),
     Send,
     Tick(Instant),
+    WindowOpened(window::Id, Size),
+    Resized(Size),
+    Rescaled(f32),
 }
 
 /// Data that `lazy` builds widgets from. Only the version is hashed, so
@@ -152,6 +174,8 @@ impl App {
             messages: Versioned::default(),
             draft: String::new(),
             scrolling_since: None,
+            window: Size::ZERO,
+            scale: None,
         };
         (app, Task::stream(receiver))
     }
@@ -188,17 +212,49 @@ impl App {
                     return scroll_messages(autoscroll_position(now - since));
                 }
             }
+            // The scale isn't in the window's events until it changes.
+            Message::WindowOpened(id, size) => {
+                self.window = size;
+                return window::scale_factor(id).map(Message::Rescaled);
+            }
+            Message::Resized(size) => {
+                self.window = size;
+                self.report_window();
+            }
+            Message::Rescaled(scale) => {
+                self.scale = Some(scale);
+                self.report_window();
+            }
         }
         Task::none()
     }
 
+    fn report_window(&self) {
+        if let Some(scale) = self.scale {
+            window_size(
+                (self.window.width * scale).round() as u32,
+                (self.window.height * scale).round() as u32,
+                scale,
+            );
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         // No timer at all unless autoscrolling, so idle stays idle.
-        if self.scrolling_since.is_some() {
+        let ticks = if self.scrolling_since.is_some() {
             iced::time::every(AUTOSCROLL_TICK).map(Message::Tick)
         } else {
             Subscription::none()
-        }
+        };
+        let window = event::listen_with(|event, _status, id| match event {
+            iced::Event::Window(window::Event::Opened { size, .. }) => {
+                Some(Message::WindowOpened(id, size))
+            }
+            iced::Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+            iced::Event::Window(window::Event::Rescaled(scale)) => Some(Message::Rescaled(scale)),
+            _ => None,
+        });
+        Subscription::batch([ticks, window])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -216,10 +272,16 @@ impl App {
             .as_ref()
             .and_then(|id| self.chats.data.iter().find(|c| &c.id == id))
             .map_or("", |c| c.title.as_str());
-        let header = container(text(title).font(BOLD).size(16))
-            .padding([14, 20])
-            .width(Fill)
-            .style(|_| container::background(rgb(colors::SIDEBAR)));
+        let header = container(
+            row![
+                text(title).font(BOLD).size(16).width(Fill),
+                Element::from(FrameCounter)
+            ]
+            .align_y(Center),
+        )
+        .padding([14, 20])
+        .width(Fill)
+        .style(|_| container::background(rgb(colors::SIDEBAR)));
 
         // Anchored to the bottom: the scroll offset counts from the newest
         // message, so the list starts there and stays put when older ones
@@ -437,6 +499,48 @@ fn theme() -> Theme {
             danger: rgb(colors::UNREAD),
         },
     )
+}
+
+/// Draws nothing, but iced draws it with every frame (it's in the header,
+/// always on screen), so it counts the frames for measure.sh.
+struct FrameCounter;
+
+impl<Message, Theme, Renderer: iced::advanced::Renderer> Widget<Message, Theme, Renderer>
+    for FrameCounter
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(1.0), Length::Fixed(1.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(Size::new(1.0, 1.0))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        frame_drawn();
+    }
+}
+
+impl<Message, Theme, Renderer: iced::advanced::Renderer> From<FrameCounter>
+    for Element<'_, Message, Theme, Renderer>
+{
+    fn from(counter: FrameCounter) -> Self {
+        Element::new(counter)
+    }
 }
 
 fn rgb(Rgb(r, g, b): Rgb) -> Color {

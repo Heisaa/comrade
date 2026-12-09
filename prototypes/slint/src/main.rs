@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use comrade_proto::{
-    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb, Style, WINDOW,
-    autoscroll_position, chat_items, colors, message_items,
+    AUTOSCROLL_TICK, ChatItem, Core, CoreEvent, MessageItem, Options, Piece, Rgb, Style,
+    autoscroll_position, chat_items, colors, frame_drawn, message_items, window_size,
 };
 use slint::{ComponentHandle, Model, ModelRc, StyledText, Timer, TimerMode, VecModel};
 
@@ -16,9 +16,15 @@ slint::include_modules!();
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::from_args();
     let ui = AppWindow::new()?;
+    // The app ID a window manager matches windows by (Wayland's app_id,
+    // X11's WM_CLASS). It needs the platform, which exists once there's a
+    // window, and must be set before the window is shown.
+    slint::set_xdg_app_id("comrade-slint")?;
+    let (width, height) = options.window;
     ui.window()
-        .set_size(slint::LogicalSize::new(WINDOW.0 as f32, WINDOW.1 as f32));
+        .set_size(slint::LogicalSize::new(width as f32, height as f32));
     set_colors(&ui);
+    count_frames(&ui);
 
     // The chat on screen. The core thread reads it too, to skip converting
     // other chats' messages.
@@ -106,6 +112,21 @@ fn autoscroll(ui: &AppWindow) -> Timer {
         ui.invoke_scroll_to(autoscroll_position(started.elapsed()));
     });
     timer
+}
+
+/// Counts frames for measure.sh. Slint draws a frame for each of winit's
+/// `RedrawRequested`, which reach this filter just before it does, with
+/// either renderer.
+fn count_frames(ui: &AppWindow) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    ui.window().on_winit_window_event(|window, event| {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            frame_drawn();
+            let size = window.size();
+            window_size(size.width, size.height, window.scale_factor());
+        }
+        EventResult::Propagate
+    });
 }
 
 fn show_title(ui: &AppWindow, chat_id: &str) {

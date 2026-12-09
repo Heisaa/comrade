@@ -1,0 +1,26 @@
+[package]
+name = "comrade-gpui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: the prototypes stay out of comrade's build.
+[workspace]
+
+[dependencies]
+comrade-proto = { path = "../common" }
+# GPUI as Zed's main branch has it: `gpui-pre` is a weekly snapshot of it on
+# crates.io (this one of zed@344bcda, 2026-12-07), made by the authors of
+# gpui-component. The `gpui` 0.2.2 there is from October 2025 and still draws
+# with Blade; Zed has since moved to wgpu and split the platforms out into
+# `gpui_platform`. Pinned exactly, as each snapshot can break the last.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = [
+    "x11",
+    "wayland",
+] }
+# For the channel from the core's thread; GPUI uses it too.
+futures = "0.3"
+
+[profile.release]
+strip = true

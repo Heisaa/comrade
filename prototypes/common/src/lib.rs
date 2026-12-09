@@ -11,8 +11,14 @@
 //! into [`chat_items`] and [`message_items`] to draw. The core opens the
 //! most recent chat by itself and loads [`Options::messages`] of it, then
 //! prints `comrade-proto: ready` on stderr, which `measure.sh` waits for.
+//!
+//! A prototype also calls [`frame_drawn`] for every frame it draws and
+//! [`window_size`] with its window's size in physical pixels. On SIGUSR1 the
+//! core prints both on stderr (see [`report`]), which is how `measure.sh`
+//! counts frames without the program waking up to report by itself.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,7 +33,8 @@ pub use comrade_core::api::{ChatMessages, Event as CoreEvent, Message};
 pub use comrade_core::store::ChatSummary;
 pub use view::*;
 
-/// The window every prototype opens, in logical pixels.
+/// The window every prototype opens unless `--size` says otherwise, in
+/// logical pixels.
 pub const WINDOW: (u32, u32) = (1280, 800);
 /// How often to move the autoscroll on.
 pub const AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
@@ -42,10 +49,13 @@ pub struct Options {
     pub autoscroll: bool,
     /// Messages to load in the open chat.
     pub messages: usize,
+    /// The window's size in logical pixels: [`WINDOW`], or `--size WxH`.
+    pub window: (u32, u32),
 }
 
 impl Options {
-    /// `--demo`, `--autoscroll`, `--messages N`. Call it first in `main`:
+    /// `--demo`, `--autoscroll`, `--messages N`, `--size WxH`. Call it
+    /// first in `main`:
     /// it also reads the local time zone, which has to happen before any
     /// other thread starts.
     pub fn from_args() -> Self {
@@ -55,6 +65,7 @@ impl Options {
             demo: false,
             autoscroll: false,
             messages: 500,
+            window: WINDOW,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -66,6 +77,16 @@ impl Options {
                         .next()
                         .and_then(|n| n.parse().ok())
                         .unwrap_or_else(|| usage("--messages needs a number"));
+                }
+                "--size" => {
+                    options.window = args
+                        .next()
+                        .and_then(|size| {
+                            let (w, h) = size.split_once('x')?;
+                            Some((w.parse().ok()?, h.parse().ok()?))
+                        })
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or_else(|| usage("--size needs a size like 1440x900"));
                 }
                 "-h" | "--help" => usage(""),
                 other => usage(&format!("unknown option {other}")),
@@ -80,13 +101,16 @@ fn usage(problem: &str) -> ! {
         eprintln!("{problem}");
     }
     eprintln!(
-        "usage: {} [--demo] [--autoscroll] [--messages N]\n\n  \
+        "usage: {} [--demo] [--autoscroll] [--messages N] [--size WxH]\n\n  \
          --demo        generated chats instead of a copy of your comrade cache\n  \
          --autoscroll  scroll the open chat down and up by itself\n  \
-         --messages N  messages to load in the open chat (default 500)",
+         --messages N  messages to load in the open chat (default 500)\n  \
+         --size WxH    the window's size in logical pixels (default {}x{})",
         std::env::args()
             .next()
-            .unwrap_or_else(|| "prototype".into())
+            .unwrap_or_else(|| "prototype".into()),
+        WINDOW.0,
+        WINDOW.1,
     );
     std::process::exit(if problem.is_empty() { 0 } else { 2 });
 }
@@ -147,19 +171,24 @@ impl Core {
             )
         };
         // Closing the window drops the directory, but measure.sh stops
-        // programs with a signal, which would leave the copy behind.
+        // programs with a signal, which would leave the copy behind. It
+        // also asks for the frame count with SIGUSR1.
         let path = dir.path().to_owned();
         runtime.spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
-            let (Ok(mut term), Ok(mut int)) = (
+            let (Ok(mut term), Ok(mut int), Ok(mut usr1)) = (
                 signal(SignalKind::terminate()),
                 signal(SignalKind::interrupt()),
+                signal(SignalKind::user_defined1()),
             ) else {
                 return;
             };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
+            loop {
+                tokio::select! {
+                    _ = term.recv() => break,
+                    _ = int.recv() => break,
+                    _ = usr1.recv() => eprintln!("comrade-proto: {}", report()),
+                }
             }
             let _ = std::fs::remove_dir_all(&path);
             std::process::exit(0);
@@ -344,6 +373,45 @@ fn copy_cache(to: &Path) -> Result<String, String> {
         .ok_or_else(|| "the cache doesn't know who you are yet; run comrade once".to_owned())
 }
 
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// The window's size in physical pixels, width in the high half; 0 until
+/// a prototype says.
+static WINDOW_PX: AtomicU64 = AtomicU64::new(0);
+/// The window's scale factor, as `f32` bits.
+static SCALE: AtomicU32 = AtomicU32::new(0);
+
+/// Count a frame the window drew. Call it once per frame, from wherever
+/// the toolkit lets code see frames go by.
+pub fn frame_drawn() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The window's size in physical pixels and its scale factor. Call it
+/// whenever they may have changed; once a frame is fine.
+pub fn window_size(width: u32, height: u32, scale: f32) {
+    WINDOW_PX.store(
+        u64::from(width) << 32 | u64::from(height),
+        Ordering::Relaxed,
+    );
+    SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+/// What SIGUSR1 prints after `comrade-proto: `: `frames 1234, window
+/// 2560x1600 px, scale 2`, or `no window` from a program without one.
+pub fn report() -> String {
+    let size = WINDOW_PX.load(Ordering::Relaxed);
+    if size == 0 {
+        return "no window".into();
+    }
+    format!(
+        "frames {}, window {}x{} px, scale {}",
+        FRAMES.load(Ordering::Relaxed),
+        size >> 32,
+        size & 0xffff_ffff,
+        f32::from_bits(SCALE.load(Ordering::Relaxed)),
+    )
+}
+
 /// Where the autoscroll is at `elapsed`, from 0.0 (the oldest message
 /// loaded) to 1.0 (the newest): from the bottom to the top and back every
 /// eight seconds.
@@ -378,6 +446,17 @@ mod tests {
     }
 
     #[test]
+    fn reports_frames_and_the_window() {
+        assert_eq!(report(), "no window");
+        window_size(2560, 1600, 2.0);
+        frame_drawn();
+        frame_drawn();
+        assert_eq!(report(), "frames 2, window 2560x1600 px, scale 2");
+        window_size(1920, 1200, 1.5);
+        assert_eq!(report(), "frames 2, window 1920x1200 px, scale 1.5");
+    }
+
+    #[test]
     fn loads_until_the_target_or_the_start() {
         let mut loader = Loader::default();
         let mut step =
@@ -402,6 +481,7 @@ mod tests {
             demo: true,
             autoscroll: false,
             messages: 300,
+            window: WINDOW,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let core = Core::start(&options, move |e| {
