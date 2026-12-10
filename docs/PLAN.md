@@ -16,7 +16,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 **Later**
 
 - Team channels (needs permissions that usually require admin consent)
-- Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
+- Seeing colleagues' presence (yours is set: Available while comrade runs, and the status you choose)
 - Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), mentioning `@everyone`
 - Saving attachments to disk; sending files other than images; animated GIFs in the terminal
 - GPUI desktop frontend
@@ -49,10 +49,13 @@ The whole project depends on one app registration that your tenant allows; check
 | `Chat.ReadWrite` | List chats, read messages, mark chats read and unread, subscribe to new messages | No | v1 |
 | `ChatMessage.Send` | Send chat messages | No | v1 |
 | `User.ReadBasic.All` | Names and photos of chat members; finding people to start a chat with | No | v1 |
+| `Presence.ReadWrite` | Showing you as Available while comrade runs, and setting your status | No | Since Dec 10, 2026 |
 | `Presence.Read.All` | Colleagues' presence | No | Later |
 | `Channel.ReadBasic.All` | List channels in your teams | No | Later |
 | `ChannelMessage.Send` | Post in channels | No | Later |
 | `ChannelMessage.Read.All` | Read channel messages | **Yes** | Later |
+
+A sign-in from before comrade asked for `Presence.ReadWrite` keeps working: renewals that Entra refuses for lack of consent (AADSTS65001) are retried without it, and comrade offers to sign in again to add it. `presence = false` in the config leaves it out of the sign-in altogether, for tenants that won't allow it.
 
 Source: [Graph permissions reference](https://learn.microsoft.com/en-us/graph/permissions-reference). Reading channels needs an admin to approve `ChannelMessage.Read.All`, which is why channels are not in v1. Change-notification subscriptions for your chats need no extra scope; `Chat.ReadWrite` covers them.
 
@@ -176,6 +179,8 @@ v1 needs these Graph v1.0 calls, all under `https://graph.microsoft.com/v1.0`. C
 | Delete your message, or bring it back | `POST /users/{my-id}/chats/{id}/messages/{id}/softDelete` (`undoSoftDelete`) | `Chat.ReadWrite` | No body; `204`. Only under `/users/{id}` |
 | Find people | `GET /users?$search="displayName:rob" OR "mail:rob"&$select=id,displayName,mail,userPrincipalName` | `User.ReadBasic.All` | Needs `ConsistencyLevel: eventual`. Several words: each must start a word of the name. Asked once typing pauses for 300 ms, after the cached members who match |
 | Start a chat | `POST /chats` | `Chat.ReadWrite` | `oneOnOne` for one other person (the existing chat comes back if there is one), `group` for more, each member `owner` bound as `users('{id}')`; not retried after a 503 |
+| Your presence session | `POST /users/{my-id}/presence/setPresence`, `clearPresence` | `Presence.ReadWrite` | `sessionId` is the client ID; Available every 4 minutes while you're there (it fades after 5), Away every 50 while your desktop is idle or locked, each lasting an hour; cleared on exit and before sleep |
+| Your status | `POST /users/{my-id}/presence/setUserPreferredPresence`, `clearUserPreferredPresence` | `Presence.ReadWrite` | Wins over every session; Teams keeps it a day (Busy, Do not disturb) or a week |
 
 Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [list messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages), [send message](https://learn.microsoft.com/en-us/graph/api/chat-post-messages), [mark chat read](https://learn.microsoft.com/en-us/graph/api/chat-markchatreadforuser), [mark chat unread](https://learn.microsoft.com/en-us/graph/api/chat-markchatunreadforuser), [chat message notifications](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks).
 
@@ -400,13 +405,14 @@ Live updates were built before M2, since the subscription was the last open ques
 
 **What people would miss** (Dec 10, 2026)
 
-What a day with comrade instead of Teams would run into first, in both frontends.
+Five things a day with comrade instead of Teams would run into first, in both frontends.
 
 - [x] Editing and deleting your messages: `Command::Edit` goes through the outbox with sends, as a `PATCH` of the body and mentions that keeps the old body's `<attachment>` tags (quotes and files stay), then a `GET` to cache it; `Event::Sent` answers it, so a failed edit goes back into the box. `edit_draft` turns a message into compose-box text with `@Name` mentions, joining newer Teams' one-`<at>`-per-word mentions into one. Messages with images can't be edited (the edit would lose them), and formatting becomes plain text. `Command::Delete` soft-deletes and shows it at once (keeping `modified_at`, so Teams' version replaces it); `Command::Undelete` brings it back. In the terminal, the message picker (`e`) gained `r` reply (the terminal can reply with a quote now), `e` edit and `d` delete (asks first; brings back a deleted one), and ↑ in an empty box edits your newest message. The window has Edit and Delete next to Reply and in the right-click menu, an "Editing your message" bar like the reply's, ↑ in an empty box, and "You deleted this message" with Undo
 - [x] Writing @mentions: `@Name` in the text for a person in `mentions` becomes `<at id="n">Name</at>` with its `mentions` entry; the longest name wins, and an `@` inside a word is left alone. `ChatMessages.members` lists who can be mentioned. Both frontends list matching members as you type `@`; the window catches ↑↓, Enter, Tab and Esc for the list with `intercept_keystrokes` before the compose box sees them
 - [x] Pasting images: `Command::Send` takes `pictures` (PNG, JPEG or GIF, at most 4 MB each), sent as `hostedContents` and shown at most 500 by 400. The terminal reads the clipboard with `wl-paste` or `xclip` (Ctrl+V), converting other types to PNG and large ones to JPEG. The window takes pasted images, dropped files and a file picker (+), checks them with the `image` crate, and shows thumbnails above the box; a failed send puts back the text and pictures
 - [x] Starting chats: `Command::FindPeople` answers at once from cached members, then from `GET /users?$search` once typing pauses; `Command::StartChat` creates a one-on-one or group chat (or finds the one-on-one), caches it with its members and answers with `Event::ChatStarted`. The terminal's `n` opens a people picker in the chat list's place; the window's New chat (Ctrl+N, `[keys.gui] new_chat`) puts one in the messages' place, with chips for the people picked and a name for a group chat
-- [ ] Try them for real: edit, delete and undo, a mention notifying someone, a pasted screenshot from both clipboards, and starting a one-on-one and a group chat
+- [x] Presence: `core/src/presence.rs` keeps comrade's presence session (Available, or Away while logind says the desktop is idle or locked), ends it on exit and before sleep (its own logind delay lock), and sets or clears your chosen status, kept in the cache as long as Teams keeps it. It needs `Presence.ReadWrite`: older sign-ins renew without it, and `Command::SignIn` signs in again from inside either frontend (`Event::SignInPrompt`, `Event::SignedIn`). The terminal shows it in the status bar, and `S` chooses a status or signs in again; the window shows a coloured dot at the foot of the chat list, with a menu, and offers "Sign in again" when signed out instead of asking you to reopen it
+- [ ] Try them for real: edit, delete and undo, a mention notifying someone, a pasted screenshot from both clipboards, starting a one-on-one and a group chat, and colleagues seeing you Available, Away when locked, then Offline after quitting
 
 ## Risks and open questions
 
@@ -432,7 +438,8 @@ The biggest risk is tenant policy, not code, so `comrade check` comes first.
 | HTML message bodies | Lossy rendering in the TUI | Keep raw HTML; GPUI can render more later |
 | GPUI API churn | Breakage on update | Pin `gpui-pre` and `gpui-component` to exact versions and update them together; commit `Cargo.lock` |
 | Company policy on unofficial clients | Disallowed tool | Confirm with IT. The app uses your own registration, delegated scopes and Microsoft's documented change-notification route; notification IDs stay on your machine, and Tailscale only passes along encrypted traffic. Mention that the machine has a public HTTPS address through Funnel |
-| Your presence while using only this client | Colleagues see you as Away or Offline | Later: set your own presence through Graph |
+| Your presence while using only this client | Colleagues see you as Away or Offline | comrade keeps its own presence session (Available, or Away while the desktop is idle or locked) and sets your chosen status; needs `Presence.ReadWrite` |
+| A tenant that won't allow `Presence.ReadWrite` | Signing in asks for it, and fails | `presence = false` leaves it out of the sign-in |
 
 **Open questions**
 

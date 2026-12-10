@@ -161,12 +161,15 @@ impl App {
         let http = comrade_core::http_client()?;
         let secrets =
             SecretStore::open(&config.tenant_id, &config.client_id, &paths.token_file()).await;
-        let auth = Arc::new(Auth::new(
-            http.clone(),
-            Endpoints::entra(&config.tenant_id),
-            &config.client_id,
-            secrets,
-        ));
+        let auth = Arc::new(
+            Auth::new(
+                http.clone(),
+                Endpoints::entra(&config.tenant_id),
+                &config.client_id,
+                secrets,
+            )
+            .with_presence(config.presence),
+        );
         let graph = Graph::new(http, auth.clone());
         Ok(Self {
             config,
@@ -342,19 +345,23 @@ async fn check(paths: &Paths, device_code: bool) -> Result<()> {
         Err(e) => return Err(e),
     }
 
-    if let Some(granted) = app.auth.granted_scopes() {
-        let granted: Vec<String> = granted
+    if app.auth.granted_scopes().is_some() {
+        let missing: Vec<&str> = app
+            .auth
+            .scopes()
             .split_whitespace()
-            .map(|s| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase())
-            .collect();
-        let missing: Vec<&str> = auth::SCOPES
-            .split_whitespace()
-            .filter(|s| *s != "offline_access" && !granted.contains(&s.to_ascii_lowercase()))
+            .filter(|s| *s != "offline_access" && app.auth.has_scope(s) == Some(false))
             .collect();
         if missing.is_empty() {
-            row("Consent", "all v1 permissions granted");
+            row("Consent", "all permissions granted");
         } else {
             row("Consent", &format!("MISSING {}", missing.join(", ")));
+            if missing == [auth::PRESENCE_SCOPE] {
+                println!(
+                    "{:<14} signed in before comrade set your presence: run `comrade login` to allow it",
+                    ""
+                );
+            }
         }
     }
 

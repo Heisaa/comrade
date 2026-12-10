@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{Auth, OAuthError, SCOPES, SignInPrompt, TokenFailure, TokenResponse, snippet};
+use super::{Auth, OAuthError, SignInPrompt, TokenFailure, TokenResponse, snippet};
 use crate::{Error, Result};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -33,7 +33,10 @@ where
     let response = auth
         .http
         .post(&auth.endpoints.device_code)
-        .form(&[("client_id", auth.client_id.as_str()), ("scope", SCOPES)])
+        .form(&[
+            ("client_id", auth.client_id.as_str()),
+            ("scope", auth.scopes),
+        ])
         .send()
         .await?;
     let status = response.status();

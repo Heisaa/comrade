@@ -163,8 +163,21 @@ const TOKEN_OK: &str = r#"{"token_type":"Bearer","scope":"User.Read","expires_in
 /// A Graph client whose API calls go to `server` under `/v1.0`, signed in
 /// through a separate token server that always succeeds.
 pub async fn test_graph(server: &TestServer, dir: &tempfile::TempDir) -> crate::graph::Graph {
+    test_graph_granted(server, dir, "User.Read").await
+}
+
+/// [`test_graph`], with the token granting these scopes.
+pub async fn test_graph_granted(
+    server: &TestServer,
+    dir: &tempfile::TempDir,
+    scopes: &'static str,
+) -> crate::graph::Graph {
     use crate::auth::{Auth, Endpoints, SecretStore};
-    let tokens = TestServer::start(|_| Reply::json(200, TOKEN_OK)).await;
+    let token = TOKEN_OK.replace(
+        "\"scope\":\"User.Read\"",
+        &format!("\"scope\":\"{scopes}\""),
+    );
+    let tokens = TestServer::start(move |_| Reply::json(200, &token)).await;
     let secrets = SecretStore::file_only(&dir.path().join("refresh-token"));
     secrets.save("RT0").await.unwrap();
     let auth = Arc::new(Auth::new(

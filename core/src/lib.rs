@@ -13,6 +13,7 @@ pub mod lock;
 pub mod notify;
 pub mod open;
 pub mod paths;
+pub mod presence;
 pub mod push;
 pub mod store;
 pub mod sync;

@@ -4,7 +4,8 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
 
 use comrade_core::api::{
-    Message, Person, QUICK_REACTIONS, Quoted, Reactions, SearchResult, SyncStatus, can_react_with,
+    Message, Person, PresenceStatus, QUICK_REACTIONS, Quoted, Reactions, SearchResult, SyncStatus,
+    can_react_with,
 };
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
@@ -27,7 +28,7 @@ use crate::LOCAL_OFFSET;
 use crate::clipboard;
 use crate::images::{Images, Want};
 use crate::keys::{Action, Context, Keymap};
-use crate::view::{Focus, LinkItem, Pending, Ui};
+use crate::view::{Focus, LinkItem, Pending, StatusItem, Ui};
 
 /// Message bodies start after "HH:MM  ".
 const INDENT: usize = 7;
@@ -65,6 +66,9 @@ pub struct Areas {
     /// The people picker for a new chat, and the people in it.
     pub people: Option<Rect>,
     pub people_list: Option<ListArea>,
+    /// The list of statuses over the messages, and its items.
+    pub statuses: Option<Rect>,
+    pub status_list: Option<ListArea>,
 }
 
 /// The quick reactions' line, and the columns of each.
@@ -276,7 +280,7 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
             Focus::Chats => draw_chats(frame, main, ui),
             Focus::Search => draw_search(frame, main, ui),
             Focus::People => draw_people(frame, main, ui),
-            Focus::Messages | Focus::Compose | Focus::Links | Focus::React => {
+            Focus::Messages | Focus::Compose | Focus::Links | Focus::React | Focus::Status => {
                 draw_messages(frame, main, ui)
             }
         }
@@ -298,9 +302,15 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
     if ui.links.is_some() {
         draw_links(frame, messages, ui);
     }
+    if ui.statuses.is_some() {
+        draw_statuses(frame, messages, ui);
+    }
     draw_status(frame, status, ui);
     if let Some(PushStatus::ApproveFunnel { url }) = &ui.push {
         draw_approval(frame, main, url);
+    }
+    if let Some((text, url)) = &ui.sign_in {
+        draw_sign_in(frame, main, text, url, ui.hyperlinks);
     }
 }
 
@@ -1523,6 +1533,9 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
     if let Some((_, what)) = &ui.opening {
         add(Span::styled(format!("opening {what}…"), Style::new().dim()));
     }
+    if let Some(presence) = &ui.presence {
+        add(presence_span(presence));
+    }
     if let Some(push) = &ui.push {
         add(match push {
             PushStatus::Connecting => Span::styled("◌ connecting", Style::new().fg(Color::Yellow)),
@@ -1577,6 +1590,33 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
     }
 }
 
+/// Your presence: "● Available", in its colour.
+fn presence_span(presence: &PresenceStatus) -> Span<'static> {
+    match presence {
+        PresenceStatus::NeedsSignIn => {
+            Span::styled("status: sign in again", Style::new().fg(Color::Yellow))
+        }
+        PresenceStatus::Failed { reason } => Span::styled(
+            format!("✗ status: {}", fit(reason, 40)),
+            Style::new().fg(Color::Red),
+        ),
+        set => {
+            let label = set.label().unwrap_or("Available");
+            Span::styled(format!("● {label}"), Style::new().fg(status_color(label)))
+        }
+    }
+}
+
+/// Green for Available, red for Busy, yellow for Away…
+fn status_color(label: &str) -> Color {
+    match label {
+        "Available" => Color::Green,
+        "Busy" | "Do not disturb" => Color::Red,
+        "Be right back" | "Away" | "Appear away" => Color::Yellow,
+        _ => Color::DarkGray,
+    }
+}
+
 /// What the keys do where you are, from your bindings: "↑↓ move  ⏎ open…".
 fn status_hints(keys: &Keymap, focus: Focus) -> String {
     let first = |context, action| keys.first(context, action).map(|k| k.to_string());
@@ -1604,6 +1644,7 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (first(panes, Action::MarkUnread), "unread"),
             (first(panes, Action::Search), "search"),
             (first(panes, Action::NewChat), "new chat"),
+            (first(panes, Action::Status), "status"),
             (first(panes, Action::Quit), "quit"),
         ],
         Focus::Messages => vec![
@@ -1647,6 +1688,11 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (first(search, Action::SearchToMessages), "add"),
             (first(search, Action::Show), "start chat"),
             (first(search, Action::CloseSearch), "close"),
+        ],
+        Focus::Status => vec![
+            (keys.pair(links, Action::LinkUp, Action::LinkDown), "move"),
+            (first(links, Action::Follow), "choose"),
+            (first(links, Action::CloseLinks), "close"),
         ],
         Focus::React => vec![
             (Some("1-6".to_owned()), "react"),
@@ -1898,6 +1944,110 @@ fn tail(s: &str, width: usize) -> String {
         used += chars[start].width().unwrap_or(0);
     }
     chars[start..].iter().collect()
+}
+
+// ---------------------------------------------------------------- status
+
+/// Your status to choose, over the messages; the one chosen ticked.
+fn draw_statuses(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    let Some(statuses) = &mut ui.statuses else {
+        return;
+    };
+    let width = area.width.saturating_sub(4).min(30);
+    let rows = u16::try_from(statuses.items.len()).unwrap_or(u16::MAX);
+    let height = rows.saturating_add(2).min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    ui.areas.statuses = Some(popup);
+    let block = pane("Your status", true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let items: Vec<ListItem> = statuses
+        .items
+        .iter()
+        .map(|&item| {
+            let tick = if statuses.current == Some(item) {
+                Span::styled(" ✓ ", Style::new().fg(ACCENT))
+            } else {
+                Span::raw("   ")
+            };
+            let dot = match item {
+                StatusItem::Status(status) => {
+                    Span::styled("● ", Style::new().fg(status_color(status.label())))
+                }
+                StatusItem::Automatic => Span::styled("◌ ", Style::new().dim()),
+                StatusItem::SignIn => Span::raw("  "),
+            };
+            ListItem::new(Line::from(vec![tick, dot, Span::raw(item.label())]))
+        })
+        .collect();
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(Color::DarkGray)),
+        inner,
+        &mut statuses.list,
+    );
+    ui.areas.status_list = Some(ListArea {
+        area: inner,
+        offset: statuses.list.offset(),
+        heights,
+    });
+}
+
+/// Where to sign in again, over everything until a key hides it.
+fn draw_sign_in(frame: &mut Frame, area: Rect, text: &str, url: &str, hyperlinks: bool) {
+    let width = area.width.saturating_sub(4).min(84);
+    let room = usize::from(width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line> = wrap(text, room).into_iter().map(Line::from).collect();
+    lines.push(Line::default());
+    let url_from = lines.len();
+    let url_lines = wrap(url, room);
+    let url_widths: Vec<usize> = url_lines.iter().map(|l| l.width()).collect();
+    lines.extend(
+        url_lines
+            .into_iter()
+            .map(|l| Line::from(Span::styled(l, Style::new().fg(ACCENT)))),
+    );
+    lines.push(Line::default());
+    lines.push(Line::from("Any key hides this; signing in goes on.".dim()));
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 3,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = pane("Sign in", true);
+    let inner = block.inner(popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    if hyperlinks {
+        // The address over several rows is still one link.
+        let id = link_id("sign-in", url);
+        for (row, width) in url_widths.into_iter().enumerate() {
+            let Ok(y) = u16::try_from(url_from + row) else {
+                break;
+            };
+            if y >= inner.height {
+                break;
+            }
+            let link = LineLink {
+                line: 0,
+                col: 0,
+                width,
+                url: url.to_owned(),
+                id,
+            };
+            hyperlink(frame.buffer_mut(), inner, inner.y + y, &link);
+        }
+    }
 }
 
 fn draw_approval(frame: &mut Frame, area: Rect, url: &str) {
@@ -2946,7 +3096,7 @@ mod tests {
         let keys = Keymap::default();
         assert_eq!(
             status_hints(&keys, Focus::Chats),
-            "↑↓ move  ⏎ open  u unread  / search  n new chat  q quit "
+            "↑↓ move  ⏎ open  u unread  / search  n new chat  S status  q quit "
         );
         assert_eq!(
             status_hints(&keys, Focus::Compose),
@@ -2962,10 +3112,11 @@ mod tests {
         bindings.main.insert("up".into(), list(&["w"]));
         bindings.main.insert("find".into(), list(&[]));
         bindings.main.insert("new_chat".into(), list(&[]));
+        bindings.main.insert("status".into(), list(&["ctrl+s"]));
         let keys = Keymap::new(&bindings).unwrap();
         assert_eq!(
             status_hints(&keys, Focus::Chats),
-            "w/↓ move  ⏎ open  u unread  x quit "
+            "w/↓ move  ⏎ open  u unread  Ctrl+S status  x quit "
         );
         assert!(status_hints(&keys, Focus::Compose).ends_with("Ctrl+Q quit "));
     }

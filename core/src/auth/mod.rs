@@ -20,9 +20,16 @@ pub use secrets::SecretStore;
 
 use crate::{Error, Result, random};
 
-/// Delegated Graph scopes for v1. Bare names mean Microsoft Graph.
-pub const SCOPES: &str =
+/// Delegated Graph scopes. Bare names mean Microsoft Graph.
+pub const SCOPES: &str = "offline_access User.Read Chat.ReadWrite ChatMessage.Send User.ReadBasic.All Presence.ReadWrite";
+
+/// [`SCOPES`] without setting your presence (`presence = false`), and what
+/// a sign-in from before comrade set it was granted.
+pub const BASE_SCOPES: &str =
     "offline_access User.Read Chat.ReadWrite ChatMessage.Send User.ReadBasic.All";
+
+/// Showing you as Available and setting your status.
+pub const PRESENCE_SCOPE: &str = "Presence.ReadWrite";
 
 /// Renew the access token this long before it expires.
 const REFRESH_MARGIN: Duration = Duration::from_secs(300);
@@ -88,6 +95,11 @@ pub struct Auth {
     http: reqwest::Client,
     endpoints: Endpoints,
     client_id: String,
+    /// What a sign-in asks for: [`SCOPES`] or [`BASE_SCOPES`].
+    scopes: &'static str,
+    /// The stored sign-in wasn't granted all of `scopes`, so renewals ask
+    /// for [`BASE_SCOPES`] until you sign in again.
+    base_only: std::sync::atomic::AtomicBool,
     secrets: SecretStore,
     cached: tokio::sync::Mutex<Option<AccessToken>>,
     granted_scopes: std::sync::Mutex<Option<String>>,
@@ -114,6 +126,7 @@ struct OAuthError {
     error: String,
     #[serde(default)]
     error_description: String,
+    suberror: Option<String>,
 }
 
 impl OAuthError {
@@ -128,6 +141,13 @@ impl OAuthError {
         } else {
             format!("{}: {first}", self.error)
         }
+    }
+
+    /// A renewal asked for a permission you haven't consented to yet.
+    fn lacks_consent(&self) -> bool {
+        self.error == "consent_required"
+            || self.suberror.as_deref() == Some("consent_required")
+            || self.error_description.contains("AADSTS65001")
     }
 
     /// Errors that only a new interactive sign-in fixes.
@@ -155,10 +175,41 @@ impl Auth {
             http,
             endpoints,
             client_id: client_id.to_owned(),
+            scopes: SCOPES,
+            base_only: std::sync::atomic::AtomicBool::new(false),
             secrets,
             cached: tokio::sync::Mutex::new(None),
             granted_scopes: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Ask for [`PRESENCE_SCOPE`] too (the default), or not
+    /// (`presence = false` in the config).
+    pub fn with_presence(mut self, presence: bool) -> Self {
+        self.scopes = if presence { SCOPES } else { BASE_SCOPES };
+        self
+    }
+
+    /// The scopes a sign-in asks for.
+    pub fn scopes(&self) -> &'static str {
+        self.scopes
+    }
+
+    /// The app registration's Application (client) ID.
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    /// Whether the last token response granted `scope`; `None` before the
+    /// first one.
+    pub fn has_scope(&self, scope: &str) -> Option<bool> {
+        let granted = self.granted_scopes()?;
+        Some(granted.split_whitespace().any(|s| {
+            s.rsplit('/')
+                .next()
+                .unwrap_or(s)
+                .eq_ignore_ascii_case(scope)
+        }))
     }
 
     pub fn secrets(&self) -> &SecretStore {
@@ -187,6 +238,9 @@ impl Auth {
         };
         let mut cached = self.cached.lock().await;
         self.accept(&mut cached, response).await?;
+        // You were asked for every scope this time.
+        self.base_only
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -205,7 +259,7 @@ impl Auth {
                 ("response_type", "code"),
                 ("redirect_uri", &redirect_uri),
                 ("response_mode", "query"),
-                ("scope", SCOPES),
+                ("scope", self.scopes),
                 ("state", &state),
                 ("code_challenge", &pkce.challenge),
                 ("code_challenge_method", "S256"),
@@ -223,7 +277,7 @@ impl Auth {
             ("code", &code),
             ("redirect_uri", &redirect_uri),
             ("code_verifier", &pkce.verifier),
-            ("scope", SCOPES),
+            ("scope", self.scopes),
         ];
         match self.token_request(&form).await {
             Ok(response) => Ok(response),
@@ -246,13 +300,33 @@ impl Auth {
             .load()
             .await?
             .ok_or_else(|| Error::AuthRequired("not signed in".into()))?;
-        let form = [
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
-            ("scope", SCOPES),
-        ];
-        match self.token_request(&form).await {
+        use std::sync::atomic::Ordering;
+        let renew = |scopes| {
+            let form = [
+                ("client_id", self.client_id.as_str()),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token.as_str()),
+                ("scope", scopes),
+            ];
+            async move { self.token_request(&form).await }
+        };
+        let base_only = self.base_only.load(Ordering::Relaxed);
+        let mut result = renew(if base_only { BASE_SCOPES } else { self.scopes }).await;
+        // Signed in before comrade asked for a new permission: renew what
+        // was granted, and leave the new one for the next sign-in.
+        if let Err(TokenFailure::OAuth(e)) = &result
+            && e.lacks_consent()
+            && !base_only
+            && self.scopes != BASE_SCOPES
+        {
+            tracing::info!(
+                "the stored sign-in lacks a newer permission; renewing without it: {}",
+                e.summary()
+            );
+            self.base_only.store(true, Ordering::Relaxed);
+            result = renew(BASE_SCOPES).await;
+        }
+        match result {
             Ok(response) => self.accept(&mut cached, response).await,
             Err(TokenFailure::OAuth(e)) if e.needs_sign_in() => {
                 tracing::warn!(error = %e.summary(), "refresh token rejected");
@@ -460,6 +534,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renews_without_a_newer_permission_until_you_sign_in_again() {
+        let server = TestServer::start(|req| {
+            let form: Vec<(String, String)> = url::form_urlencoded::parse(req.body.as_bytes())
+                .into_owned()
+                .collect();
+            let scope = &form.iter().find(|(k, _)| k == "scope").unwrap().1;
+            if scope.contains(PRESENCE_SCOPE) {
+                Reply::json(
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"AADSTS65001: The user or administrator has not consented to use the application with ID 'x'. Trace ID: 1","suberror":"consent_required"}"#,
+                )
+            } else {
+                Reply::json(200, &token_json("at", "rt-2"))
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth = auth_with(&server, &dir).await;
+        auth.secrets().save("rt-1").await.unwrap();
+        assert_eq!(auth.access_token().await.unwrap(), "at");
+        assert_eq!(auth.has_scope(PRESENCE_SCOPE), Some(false));
+        assert_eq!(auth.has_scope("chat.readwrite"), Some(true));
+        // The next renewal doesn't try the new permission again.
+        auth.invalidate("at").await;
+        auth.access_token().await.unwrap();
+        assert_eq!(server.requests().len(), 3);
+
+        // Without presence, it's never asked for.
+        let server = TestServer::start(|req| {
+            assert!(!req.body.contains("Presence"), "{}", req.body);
+            Reply::json(200, &token_json("at", "rt-3"))
+        })
+        .await;
+        let auth = auth_with(&server, &dir).await.with_presence(false);
+        assert_eq!(auth.scopes(), BASE_SCOPES);
+        auth.access_token().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn invalidate_forces_a_refresh() {
         let n = std::sync::atomic::AtomicUsize::new(0);
         let server = TestServer::start(move |_| {
@@ -545,6 +658,7 @@ mod tests {
         let e = OAuthError {
             error: "unauthorized_client".into(),
             error_description: "AADSTS700016: Application with identifier 'x' was not found. Trace ID: 2e5c Correlation ID: e8b7 Timestamp: 2026-12-08 09:53:33Z".into(),
+            suberror: None,
         };
         assert_eq!(
             e.summary(),

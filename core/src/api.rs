@@ -14,7 +14,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::auth::{SignInMethod, SignInPrompt};
 use crate::graph::Graph;
+use crate::presence::Presence;
 use crate::push::{Push, PushEvent, PushOptions, PushStatus};
 use crate::store::{self, ChatSummary, MessageRow, Store};
 use crate::{Error, Result, html, open, sync, timestamp};
@@ -41,6 +43,9 @@ pub struct ApiOptions {
     pub push: Option<PushOptions>,
     /// Where images from messages are downloaded to open them.
     pub images_dir: PathBuf,
+    /// Show you as Available in Teams while comrade runs, and let you set
+    /// your status.
+    pub presence: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +121,14 @@ pub enum Command {
         /// A group chat's name.
         topic: Option<String>,
     },
+    /// Choose your status in Teams, or go back to automatic (`None`):
+    /// Available while comrade runs, Away while your desktop is idle.
+    SetStatus(Option<Status>),
+    /// Sign in again, in the browser (or with a device code over SSH):
+    /// after [`Event::SignedOut`], or to allow setting your presence.
+    /// Answered with [`Event::SignInPrompt`] and then
+    /// [`Event::SignedIn`].
+    SignIn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +178,16 @@ pub enum Event {
     /// The chat a [`Command::StartChat`] started (or found), to open it;
     /// or why it couldn't.
     ChatStarted(std::result::Result<String, String>),
+    /// What comrade tells Teams your presence is.
+    Presence(PresenceStatus),
+    /// Sign in at this address: the browser opened to it, or (with a
+    /// device code) enter the code `text` gives there.
+    SignInPrompt {
+        text: String,
+        url: String,
+    },
+    /// Signed in again, or `Err` with why not.
+    SignedIn(std::result::Result<(), String>),
     /// Something failed that you should know about.
     Error(String),
 }
@@ -227,6 +250,87 @@ pub fn edit_draft(row: &MessageRow) -> Draft {
                 email: None,
             })
             .collect(),
+    }
+}
+
+/// A status you can choose in Teams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Available,
+    Busy,
+    DoNotDisturb,
+    BeRightBack,
+    /// "Appear away".
+    Away,
+    /// "Appear offline".
+    Offline,
+}
+
+impl Status {
+    /// In the order Teams lists them.
+    pub const ALL: [Status; 6] = [
+        Status::Available,
+        Status::Busy,
+        Status::DoNotDisturb,
+        Status::BeRightBack,
+        Status::Away,
+        Status::Offline,
+    ];
+
+    /// As Teams' status menu names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Available => "Available",
+            Status::Busy => "Busy",
+            Status::DoNotDisturb => "Do not disturb",
+            Status::BeRightBack => "Be right back",
+            Status::Away => "Appear away",
+            Status::Offline => "Appear offline",
+        }
+    }
+
+    /// `availability` and `activity` for `setUserPreferredPresence`.
+    pub(crate) fn graph(self) -> (&'static str, &'static str) {
+        match self {
+            Status::Available => ("Available", "Available"),
+            Status::Busy => ("Busy", "Busy"),
+            Status::DoNotDisturb => ("DoNotDisturb", "DoNotDisturb"),
+            Status::BeRightBack => ("BeRightBack", "BeRightBack"),
+            Status::Away => ("Away", "Away"),
+            Status::Offline => ("Offline", "OffWork"),
+        }
+    }
+}
+
+/// Your presence, as comrade sets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresenceStatus {
+    /// Your sign-in doesn't allow setting it: sign in again
+    /// ([`Command::SignIn`]) and accept the new permission.
+    NeedsSignIn,
+    /// Teams shows you as `chosen`, if you chose a status; otherwise as
+    /// Available, or Away (`away`) while your desktop is idle or locked.
+    Set { chosen: Option<Status>, away: bool },
+    /// Teams refused just now; comrade tries again in a while.
+    Failed { reason: String },
+}
+
+impl PresenceStatus {
+    /// "Available", "Away", "Do not disturb"…; `None` unless set.
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            PresenceStatus::Set {
+                chosen: Some(status),
+                ..
+            } => Some(match status {
+                Status::Away => "Away",
+                Status::Offline => "Offline",
+                status => status.label(),
+            }),
+            PresenceStatus::Set { away: true, .. } => Some("Away"),
+            PresenceStatus::Set { away: false, .. } => Some("Available"),
+            _ => None,
+        }
     }
 }
 
@@ -416,11 +520,19 @@ impl Api {
             sending: false,
             images: options.images_dir.clone(),
             image_fetches: Arc::new(tokio::sync::Semaphore::new(4)),
+            presence: None,
             people: None,
+            signing_in: None,
             #[cfg(test)]
             opened: hooks.opened,
         };
-        let task = tokio::spawn(core.run(command_rx, done_rx, options.push, hooks.fake_push));
+        let task = tokio::spawn(core.run(
+            command_rx,
+            done_rx,
+            options.push,
+            options.presence,
+            hooks.fake_push,
+        ));
         (Self { commands, task }, event_rx)
     }
 
@@ -480,8 +592,11 @@ struct Core {
     images: PathBuf,
     /// Images downloaded at once for showing in messages.
     image_fetches: Arc<tokio::sync::Semaphore>,
+    presence: Option<Presence>,
     /// The people search under way: its query, and who the cache found.
     people: Option<(String, Vec<Person>)>,
+    /// A sign-in waiting for you in the browser.
+    signing_in: Option<tokio::task::JoinHandle<()>>,
     /// Tests get what `Command::Open` would open here instead.
     #[cfg(test)]
     opened: Option<mpsc::UnboundedSender<open::Opening>>,
@@ -593,6 +708,7 @@ enum Done {
         result: Result<Vec<Person>>,
     },
     ChatStarted(Result<String>),
+    SignedIn(Result<()>),
 }
 
 impl Core {
@@ -601,10 +717,19 @@ impl Core {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut done: mpsc::UnboundedReceiver<Done>,
         push: Option<PushOptions>,
+        presence: bool,
         fake_push: Option<mpsc::Receiver<PushEvent>>,
     ) {
         let (push_tx, mut push_rx) = mpsc::channel(64);
         let push = push.map(|options| Push::start(self.graph.clone(), options, push_tx));
+        if presence {
+            self.presence = Some(Presence::start(
+                self.graph.clone(),
+                self.store.clone(),
+                self.me.clone(),
+                self.events.clone(),
+            ));
+        }
         let mut push_open = push.is_some();
         if let Some(fake) = fake_push {
             push_rx = fake;
@@ -626,9 +751,21 @@ impl Core {
                 Some(result) = done.recv() => self.done(result).await,
             }
         }
-        if let Some(push) = push {
-            push.stop().await;
+        if let Some(task) = self.signing_in.take() {
+            task.abort();
         }
+        // Both end in Teams, at the same time.
+        let presence = async {
+            if let Some(presence) = self.presence.take() {
+                presence.stop().await;
+            }
+        };
+        let push = async {
+            if let Some(push) = push {
+                push.stop().await;
+            }
+        };
+        tokio::join!(presence, push);
     }
 
     async fn command(&mut self, command: Command) {
@@ -755,6 +892,13 @@ impl Core {
                     let _ = done.send(Done::ChatStarted(result));
                 });
             }
+            Command::SetStatus(status) => match &self.presence {
+                Some(presence) => presence.choose(status),
+                None => self.emit(Event::Error(
+                    "comrade doesn't set your status: presence = false in the config".into(),
+                )),
+            },
+            Command::SignIn => self.sign_in(),
             Command::React {
                 chat_id,
                 message_id,
@@ -1067,6 +1211,26 @@ impl Core {
                     self.emit(Event::ChatStarted(Err(e.to_string())));
                 }
             },
+            Done::SignedIn(result) => {
+                self.signing_in = None;
+                match result {
+                    Ok(()) => {
+                        self.emit(Event::SignedIn(Ok(())));
+                        if let Some(presence) = &self.presence {
+                            presence.signed_in();
+                        }
+                        self.start_sync();
+                    }
+                    Err(e) => {
+                        tracing::warn!("signing in failed: {e}");
+                        let mut why = e.to_string();
+                        if let Some(hint) = crate::auth::hint(&e) {
+                            why = format!("{why} {hint}");
+                        }
+                        self.emit(Event::SignedIn(Err(why)));
+                    }
+                }
+            }
         }
     }
 
@@ -1229,6 +1393,43 @@ impl Core {
                 let _ = done.send(Done::PeopleDue { query });
             });
         }
+    }
+
+    /// Start signing in; the prompt and the result come as events.
+    fn sign_in(&mut self) {
+        if let Some(task) = self.signing_in.take() {
+            task.abort();
+        }
+        let (graph, done, events) = (
+            self.graph.clone(),
+            self.done_tx.clone(),
+            self.events.clone(),
+        );
+        self.signing_in = Some(tokio::spawn(async move {
+            let result = graph
+                .auth()
+                .sign_in(SignInMethod::for_this_session(), |prompt| {
+                    let (text, url) = match prompt {
+                        SignInPrompt::Browser { url, opened: true } => (
+                            "Sign in in your browser. If it didn't open, open this address:"
+                                .to_owned(),
+                            url.to_owned(),
+                        ),
+                        SignInPrompt::Browser { url, opened: false } => (
+                            "Open this address in a browser on this machine to sign in:".to_owned(),
+                            url.to_owned(),
+                        ),
+                        SignInPrompt::DeviceCode {
+                            message,
+                            verification_uri,
+                            ..
+                        } => (message.to_owned(), verification_uri.to_owned()),
+                    };
+                    let _ = events.send(Event::SignInPrompt { text, url });
+                })
+                .await;
+            let _ = done.send(Done::SignedIn(result));
+        }));
     }
 
     // ------------------------------------------------------------ open chat
@@ -1704,6 +1905,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         let image = server.url("/v1.0/chats/c/messages/1/hostedContents/a/$value");
@@ -1767,6 +1969,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         let sender = api.sender();
@@ -1843,6 +2046,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
 
@@ -2036,6 +2240,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
 
@@ -2114,6 +2319,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
 
@@ -2431,6 +2637,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         api.send(Command::OpenChat {
@@ -2595,6 +2802,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         api.send(Command::OpenChat {
@@ -2773,6 +2981,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         api.send(Command::OpenChat {
@@ -2931,6 +3140,7 @@ mod tests {
                 user_id: ME.into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         let names =
@@ -3029,6 +3239,137 @@ mod tests {
                 if chats.iter().any(|c| c.id == NEW && c.title == "Robert Directory"))
         })
         .await;
+        api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sets_your_presence_and_status() {
+        let server = TestServer::start(move |req| {
+            if req.path.starts_with("/v1.0/me/chats") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else if req.path.starts_with(&format!("/v1.0/users/{ME}/presence/")) {
+                Reply::status(200)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = crate::test_server::test_graph_granted(
+            &server,
+            &dir,
+            "User.Read Chat.ReadWrite Presence.ReadWrite",
+        )
+        .await;
+        let (api, mut events) = Api::start(
+            graph,
+            Store::open_in_memory().unwrap(),
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+                presence: true,
+            },
+        );
+        let presence_posts = |server: &TestServer| -> Vec<(String, serde_json::Value)> {
+            server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path.contains("/presence/"))
+                .map(|r| {
+                    let action = r.path.rsplit('/').next().unwrap().to_owned();
+                    let body = serde_json::from_str(&r.body).unwrap_or_default();
+                    (action, body)
+                })
+                .collect()
+        };
+        next(&mut events, "presence", |e| {
+            matches!(e, Event::Presence(PresenceStatus::Set { chosen: None, .. }))
+        })
+        .await;
+        // The session is set as soon as comrade starts.
+        let wait = async {
+            while presence_posts(&server).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap();
+        let (action, body) = presence_posts(&server).remove(0);
+        assert_eq!(action, "setPresence");
+        assert_eq!(body["sessionId"], "client");
+        assert_eq!(body["expirationDuration"], "PT1H");
+        assert!(
+            ["Available", "Away"].contains(&body["availability"].as_str().unwrap()),
+            "{body}"
+        );
+
+        api.send(Command::SetStatus(Some(Status::DoNotDisturb)));
+        next(&mut events, "chosen", |e| {
+            matches!(
+                e,
+                Event::Presence(PresenceStatus::Set {
+                    chosen: Some(Status::DoNotDisturb),
+                    ..
+                })
+            )
+        })
+        .await;
+        api.send(Command::SetStatus(None));
+        next(&mut events, "automatic", |e| {
+            matches!(e, Event::Presence(PresenceStatus::Set { chosen: None, .. }))
+        })
+        .await;
+        api.shutdown().await;
+        let actions: Vec<(String, serde_json::Value)> = presence_posts(&server)
+            .into_iter()
+            .filter(|(action, _)| action != "setPresence")
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (
+                    "setUserPreferredPresence".to_owned(),
+                    serde_json::json!({"availability": "DoNotDisturb", "activity": "DoNotDisturb"})
+                ),
+                (
+                    "clearUserPreferredPresence".to_owned(),
+                    serde_json::Value::Null
+                ),
+                (
+                    "clearPresence".to_owned(),
+                    serde_json::json!({"sessionId": "client"})
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_waits_for_a_new_sign_in() {
+        let server = TestServer::start(|req| {
+            assert!(!req.path.contains("/presence/"), "{}", req.path);
+            Reply::json(200, r#"{"value":[]}"#)
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let (api, mut events) = Api::start(
+            graph,
+            Store::open_in_memory().unwrap(),
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+                presence: true,
+            },
+        );
+        next(&mut events, "needs sign-in", |e| {
+            matches!(e, Event::Presence(PresenceStatus::NeedsSignIn))
+        })
+        .await;
+        api.send(Command::SetStatus(Some(Status::Busy)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         api.shutdown().await;
     }
 }

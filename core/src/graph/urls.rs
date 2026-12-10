@@ -226,6 +226,12 @@ impl Urls {
         )
     }
 
+    /// Your presence: `setPresence`, `clearPresence`,
+    /// `setUserPreferredPresence` or `clearUserPreferredPresence`.
+    pub fn presence(&self, user_id: &str, action: &str) -> String {
+        format!("{}/users/{}/presence/{action}", self.base, segment(user_id))
+    }
+
     pub fn mark_read(&self, chat_id: &str) -> String {
         format!(
             "{}/chats/{}/markChatReadForUser",
@@ -441,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn your_messages_and_chats() {
+    fn your_messages_and_presence() {
         const USER: &str = "48d31887-5fad-4d73-a9f5-3c356e68a038";
         assert_eq!(
             urls().message(CHAT, "1615971548136"),
@@ -456,6 +462,10 @@ mod tests {
             format!("{B}/users/{USER}/chats/{CHAT}/messages/1615971548136/undoSoftDelete")
         );
         assert_eq!(urls().create_chat(), format!("{B}/chats"));
+        assert_eq!(
+            urls().presence(USER, "setPresence"),
+            format!("{B}/users/{USER}/presence/setPresence")
+        );
     }
 
     #[test]

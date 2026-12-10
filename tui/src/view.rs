@@ -7,8 +7,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, ApiOptions, ChatMessages, Command, Event, Message, Person, Picture, QUICK_REACTIONS,
-    Quoted, SearchResult, SyncStatus, edit_draft,
+    Api, ApiOptions, ChatMessages, Command, Event, Message, Person, Picture, PresenceStatus,
+    QUICK_REACTIONS, Quoted, SearchResult, Status, SyncStatus, edit_draft,
 };
 use comrade_core::html::{self, TargetKind};
 use comrade_core::notify::DesktopNotifier;
@@ -50,6 +50,8 @@ pub enum Focus {
     React,
     /// Finding people for a new chat, in the chat list's place.
     People,
+    /// The list of statuses, over the messages.
+    Status,
 }
 
 pub struct Ui {
@@ -75,6 +77,12 @@ pub struct Ui {
     mention_hidden: Option<(usize, usize)>,
     /// Starting a new chat: finding the people.
     pub new_chat: Option<NewChat>,
+    /// Choosing your status.
+    pub statuses: Option<Statuses>,
+    /// Your presence in Teams, as comrade sets it.
+    pub presence: Option<PresenceStatus>,
+    /// Sign in at this address: what to do, and the address.
+    pub sign_in: Option<(String, String)>,
     /// Worth saying, but not an error: gone with the next key.
     pub notice: Option<String>,
     /// Messages on their way to Graph.
@@ -398,6 +406,63 @@ impl NewChat {
     }
 }
 
+/// What the list of statuses offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusItem {
+    /// Available while comrade runs, Away while you're idle.
+    Automatic,
+    Status(Status),
+    SignIn,
+}
+
+impl StatusItem {
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusItem::Automatic => "Automatic",
+            StatusItem::Status(status) => status.label(),
+            StatusItem::SignIn => "Sign in again",
+        }
+    }
+}
+
+pub struct Statuses {
+    pub items: Vec<StatusItem>,
+    pub list: ListState,
+    /// The status chosen now, marked in the list.
+    pub current: Option<StatusItem>,
+    /// Where you were.
+    back: Focus,
+}
+
+impl Statuses {
+    fn new(presence: Option<&PresenceStatus>, back: Focus) -> Self {
+        let mut items = vec![StatusItem::Automatic];
+        items.extend(Status::ALL.map(StatusItem::Status));
+        let current = match presence {
+            Some(PresenceStatus::Set {
+                chosen: Some(status),
+                ..
+            }) => Some(StatusItem::Status(*status)),
+            Some(PresenceStatus::Set { chosen: None, .. }) => Some(StatusItem::Automatic),
+            _ => None,
+        };
+        if matches!(presence, Some(PresenceStatus::NeedsSignIn)) {
+            items.insert(0, StatusItem::SignIn);
+        } else {
+            items.push(StatusItem::SignIn);
+        }
+        let mut list = ListState::default();
+        let at = current.and_then(|c| items.iter().position(|i| *i == c));
+        list.select(Some(at.unwrap_or(0)));
+        Self {
+            items,
+            list,
+            current,
+            back,
+        }
+    }
+}
+
 impl OpenChat {
     pub fn new(id: String) -> Self {
         Self {
@@ -441,6 +506,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
             user_id: me,
             push: Some(push),
             images_dir: paths.images_dir(),
+            presence: app.config.presence,
         },
     );
 
@@ -666,6 +732,9 @@ impl Ui {
             mention: None,
             mention_hidden: None,
             new_chat: None,
+            statuses: None,
+            presence: None,
+            sign_in: None,
             notice: None,
             clipboard: None,
             pending: Vec::new(),
@@ -791,7 +860,10 @@ impl Ui {
                 }
             }
             Event::SignedOut(why) => {
-                self.error = Some(format!("Signed out ({why}). Quit and run `comrade login`."))
+                self.error = Some(match self.keys.first(Context::Panes, Action::Status) {
+                    Some(key) => format!("Signed out ({why}). Press {key} to sign in again."),
+                    None => format!("Signed out ({why}). Quit and run `comrade login`."),
+                })
             }
             Event::People {
                 query,
@@ -830,6 +902,23 @@ impl Ui {
                     new_chat.starting = false;
                 }
                 self.error = Some(format!("Couldn't start the chat: {error}"));
+            }
+            Event::Presence(presence) => {
+                if let Some(statuses) = &mut self.statuses {
+                    let back = statuses.back;
+                    let selected = statuses.list.selected();
+                    *statuses = Statuses::new(Some(&presence), back);
+                    statuses.list.select(selected);
+                }
+                self.presence = Some(presence);
+            }
+            Event::SignInPrompt { text, url } => self.sign_in = Some((text, url)),
+            Event::SignedIn(result) => {
+                self.sign_in = None;
+                match result {
+                    Ok(()) => self.notice = Some("Signed in.".into()),
+                    Err(why) => self.error = Some(format!("Couldn't sign in: {why}")),
+                }
             }
             Event::Error(message) => self.error = Some(message),
         }
@@ -904,6 +993,13 @@ impl Ui {
             return;
         }
         let at = Position::new(mouse.column, mouse.row);
+        // A click hides the address to sign in at, as a key does.
+        if self.sign_in.is_some() {
+            if let MouseEventKind::Down(_) = mouse.kind {
+                self.sign_in = None;
+            }
+            return;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.wheel(at, true, api),
             MouseEventKind::ScrollDown => self.wheel(at, false, api),
@@ -915,6 +1011,7 @@ impl Ui {
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some(id) = self.message_at(at) {
                     self.close_links();
+                    self.close_statuses();
                     self.start_picking(Some(id));
                 }
             }
@@ -932,10 +1029,14 @@ impl Ui {
     /// The wheel scrolls the messages, or moves through the list it's over.
     fn wheel(&mut self, at: Position, up: bool, api: &Api) {
         let over = |area: Option<ratatui::layout::Rect>| area.is_some_and(|a| a.contains(at));
-        if self.links.is_some() {
+        let (link_up, link_down) = (Action::LinkUp, Action::LinkDown);
+        if self.statuses.is_some() {
+            if over(self.areas.statuses) {
+                self.statuses_action(if up { link_up } else { link_down }, api);
+            }
+        } else if self.links.is_some() {
             if over(self.areas.links) {
-                let action = if up { Action::LinkUp } else { Action::LinkDown };
-                self.links_action(action, api);
+                self.links_action(if up { link_up } else { link_down }, api);
             }
         } else if over(self.areas.people) {
             let action = if up {
@@ -965,6 +1066,17 @@ impl Ui {
     fn click(&mut self, at: Position, api: &Api) {
         let areas = self.areas.clone();
         let over = |area: Option<ratatui::layout::Rect>| area.is_some_and(|a| a.contains(at));
+        if let Some(statuses) = &mut self.statuses {
+            match areas.status_list.and_then(|l| l.index_at(at)) {
+                Some(index) => {
+                    statuses.list.select(Some(index));
+                    self.statuses_action(Action::Follow, api);
+                }
+                None if !over(areas.statuses) => self.close_statuses(),
+                None => {}
+            }
+            return;
+        }
         if self.picking.is_some() {
             // A reaction under the messages, another message, or away.
             if let Some(index) = areas.picker.as_ref().and_then(|p| p.index_at(at)) {
@@ -1047,10 +1159,11 @@ impl Ui {
     }
 
     pub fn on_key(&mut self, key: KeyEvent, api: &Api) {
-        // Any key dismisses the last error.
+        // Any key dismisses the last error, and the address to sign in at
+        // (signing in goes on).
         self.error = None;
         self.notice = None;
-        if self.answer_delete(key, api) {
+        if self.sign_in.take().is_some() || self.answer_delete(key, api) {
             return;
         }
         if self.focus == Focus::Compose && self.mention_key(key) {
@@ -1059,7 +1172,7 @@ impl Ui {
         let context = match self.focus {
             Focus::Compose => Context::Compose,
             Focus::Search | Focus::People => Context::Search,
-            Focus::Links => Context::Links,
+            Focus::Links | Focus::Status => Context::Links,
             Focus::React => Context::React,
             Focus::Chats | Focus::Messages => Context::Panes,
         };
@@ -1078,7 +1191,7 @@ impl Ui {
                         self.react_with(usize::from(digit as u8 - b'1'), api);
                     }
                 }
-                Focus::Chats | Focus::Messages | Focus::Links => {}
+                Focus::Chats | Focus::Messages | Focus::Links | Focus::Status => {}
             }
             return;
         };
@@ -1094,6 +1207,7 @@ impl Ui {
                 Focus::Links => self.links_action(action, api),
                 Focus::React => self.pick_action(action, api),
                 Focus::People => self.people_action(action, api),
+                Focus::Status => self.statuses_action(action, api),
             },
         }
     }
@@ -1402,9 +1516,48 @@ impl Ui {
                 self.new_chat = Some(NewChat::default());
                 self.focus = Focus::People;
             }
+            Action::Status => {
+                self.statuses = Some(Statuses::new(self.presence.as_ref(), self.focus));
+                self.focus = Focus::Status;
+            }
             _ => return false,
         }
         true
+    }
+
+    /// The list of statuses: choose one, or sign in again.
+    fn statuses_action(&mut self, action: Action, api: &Api) {
+        let Some(statuses) = &mut self.statuses else {
+            return;
+        };
+        let count = statuses.items.len();
+        let current = statuses.list.selected().unwrap_or(0);
+        match action {
+            Action::LinkUp => statuses.list.select(Some(current.saturating_sub(1))),
+            Action::LinkDown => statuses.list.select(Some((current + 1).min(count - 1))),
+            Action::Follow => {
+                let Some(&item) = statuses.items.get(current) else {
+                    return;
+                };
+                self.close_statuses();
+                match item {
+                    StatusItem::Automatic => api.send(Command::SetStatus(None)),
+                    StatusItem::Status(status) => api.send(Command::SetStatus(Some(status))),
+                    StatusItem::SignIn => {
+                        self.notice = Some("Signing in…".into());
+                        api.send(Command::SignIn);
+                    }
+                }
+            }
+            Action::CloseLinks => self.close_statuses(),
+            _ => {}
+        }
+    }
+
+    fn close_statuses(&mut self) {
+        if let Some(statuses) = self.statuses.take() {
+            self.focus = statuses.back;
+        }
     }
 
     /// The people picker for a new chat.
@@ -2023,6 +2176,7 @@ mod tests {
                 user_id: "me".into(),
                 push: None,
                 images_dir: dir.path().join("images"),
+                presence: false,
             },
         );
         api
@@ -3022,5 +3176,60 @@ mod tests {
         assert!(ui.new_chat.as_ref().unwrap().to.is_empty());
         ui.on_key(KeyEvent::from(KeyCode::Esc), &api);
         assert_eq!((ui.new_chat.is_none(), ui.focus), (true, Focus::Chats));
+    }
+
+    #[tokio::test]
+    async fn choosing_a_status() {
+        let (api, mut sent) = Api::detached();
+        let mut terminal = terminal();
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        ui.list.select(Some(0));
+
+        ui.on_event(
+            Event::Presence(PresenceStatus::Set {
+                chosen: None,
+                away: false,
+            }),
+            &api,
+        );
+        assert!(screen_of(&mut terminal, &mut ui).contains("● Available"));
+        ui.on_key(key('S'), &api);
+        assert_eq!(ui.focus, Focus::Status);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains("Your status") && shown.contains("✓ ◌ Automatic"),
+            "{shown}"
+        );
+        ui.on_key(key('j'), &api);
+        ui.on_key(key('j'), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            Command::SetStatus(Some(Status::Busy))
+        );
+        assert_eq!((ui.statuses.is_none(), ui.focus), (true, Focus::Chats));
+
+        // Not allowed yet: signing in again comes first.
+        ui.on_event(Event::Presence(PresenceStatus::NeedsSignIn), &api);
+        assert!(screen_of(&mut terminal, &mut ui).contains("status: sign in again"));
+        ui.on_key(key('S'), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert_eq!(sent.try_recv().unwrap(), Command::SignIn);
+        let url = "https://login.example.com/authorize?client_id=x";
+        ui.on_event(
+            Event::SignInPrompt {
+                text: "Sign in in your browser. If it didn't open, open this address:".into(),
+                url: url.into(),
+            },
+            &api,
+        );
+        assert!(screen_of(&mut terminal, &mut ui).contains(url));
+        // Any key hides it, and does nothing else.
+        ui.on_key(key('q'), &api);
+        assert!(ui.sign_in.is_none() && !ui.quit);
+        ui.on_event(Event::SignedIn(Err("cancelled".into())), &api);
+        assert_eq!(ui.error.as_deref(), Some("Couldn't sign in: cancelled"));
     }
 }

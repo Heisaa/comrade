@@ -157,12 +157,15 @@ async fn account(tx: &mpsc::UnboundedSender<Update>) -> Result<Started> {
     let http = comrade_core::http_client()?;
     let secrets =
         SecretStore::open(&config.tenant_id, &config.client_id, &paths.token_file()).await;
-    let auth = Arc::new(Auth::new(
-        http.clone(),
-        Endpoints::entra(&config.tenant_id),
-        &config.client_id,
-        secrets,
-    ));
+    let auth = Arc::new(
+        Auth::new(
+            http.clone(),
+            Endpoints::entra(&config.tenant_id),
+            &config.client_id,
+            secrets,
+        )
+        .with_presence(config.presence),
+    );
     let graph = Graph::new(http, auth.clone());
 
     // Offline is fine: the window works from the cache.
@@ -211,6 +214,7 @@ async fn account(tx: &mpsc::UnboundedSender<Update>) -> Result<Started> {
             user_id: me,
             push: Some(push),
             images_dir: paths.images_dir(),
+            presence: config.presence,
         },
     );
     Ok(Started {
@@ -253,6 +257,8 @@ fn offline(database: &std::path::Path, me: &str, scratch: &std::path::Path) -> R
             user_id: me.to_owned(),
             push: None,
             images_dir: scratch.join("images"),
+            // Nothing to tell, offline.
+            presence: false,
         },
     );
     Ok(Started {

@@ -26,6 +26,8 @@ pub(crate) struct SleepWatcher {
     proxy: ManagerProxy<'static>,
     signals: PrepareForSleepStream,
     lock: Option<zbus::OwnedFd>,
+    /// What the lock is for, as `systemd-inhibit --list` shows it.
+    why: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +38,9 @@ pub(crate) enum Power {
 
 impl SleepWatcher {
     /// `None` without a system bus or logind (containers, some SSH hosts);
-    /// push then just doesn't react to sleep.
-    pub async fn start() -> Option<Self> {
+    /// push then just doesn't react to sleep. `why` says what comrade does
+    /// before sleep.
+    pub async fn start(why: &'static str) -> Option<Self> {
         let result: zbus::Result<Self> = async {
             let connection = zbus::Connection::system().await?;
             let proxy = ManagerProxy::new(&connection).await?;
@@ -46,6 +49,7 @@ impl SleepWatcher {
                 proxy,
                 signals,
                 lock: None,
+                why,
             };
             watcher.take_lock().await;
             Ok(watcher)
@@ -67,12 +71,7 @@ impl SleepWatcher {
         }
         match self
             .proxy
-            .inhibit(
-                "sleep",
-                "comrade",
-                "Pause Teams notifications before sleep",
-                "delay",
-            )
+            .inhibit("sleep", "comrade", self.why, "delay")
             .await
         {
             Ok(fd) => self.lock = Some(fd),

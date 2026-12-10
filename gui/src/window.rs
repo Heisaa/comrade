@@ -10,22 +10,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, Command, Draft, Event, Person, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
+    Api, Command, Draft, Event, Person, PresenceStatus, QUICK_REACTIONS, Reactions, Status,
+    SyncStatus, can_react_with,
 };
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use comrade_core::store::Importance;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, ElementId, Entity,
-    ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
-    ImageSource, KeyDownEvent, Keystroke, ListAlignment, MouseButton, ObjectFit, PathPromptOptions,
-    ScrollStrategy, SharedString, Stateful, StrikethroughStyle, StyleRefinement, StyledImage,
-    StyledText, Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div,
-    font, img, prelude::*, px, relative, uniform_list,
+    Anchor, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, ElementId,
+    Entity, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
+    Hsla, ImageSource, Interactivity, KeyDownEvent, Keystroke, ListAlignment, MouseButton,
+    ObjectFit, PathPromptOptions, ScrollStrategy, SharedString, Stateful, StrikethroughStyle,
+    StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun, UnderlineStyle,
+    UniformListScrollHandle, Window, div, font, img, prelude::*, px, relative, uniform_list,
 };
-use gpui_base::TextSelection;
+use gpui_base::{Selectable, TextSelection};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::tooltip::Tooltip;
 
@@ -34,7 +35,7 @@ use crate::images::{self, Attached, Images, Look};
 use crate::keys::{Action, Keymap};
 use crate::model::{
     Block, ChatItem, MessageItem, Messages, Piece, Quote, Rgb, clock, colors, mention_at,
-    mention_matches, mention_text, mentioned,
+    mention_matches, mention_text, mentioned, presence_line,
 };
 use crate::text::MessageText;
 
@@ -222,6 +223,20 @@ struct NewChat {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Signing in again, at the foot of the chat list.
+enum SignInLine {
+    /// Signed out, and why: nothing reaches Teams until you sign in.
+    Needed(String),
+    /// Asked to sign in; the address comes next.
+    Waiting,
+    /// Sign in at `url`.
+    Prompt {
+        text: String,
+        url: String,
+    },
+    Done(Result<(), String>),
+}
+
 pub struct Comrade {
     source: Source,
     runtime: tokio::runtime::Handle,
@@ -256,6 +271,9 @@ pub struct Comrade {
     mention_list: Option<MentionList>,
     /// Picking people for a new chat, in place of the open one.
     new_chat: Option<NewChat>,
+    /// Your presence in Teams, if comrade sets it.
+    presence: Option<PresenceStatus>,
+    sign_in: Option<SignInLine>,
     /// The message a click on a quote scrolled to, lit up for a moment.
     flash: Option<String>,
     pending: Vec<Pending>,
@@ -348,6 +366,8 @@ impl Comrade {
             attached: HashMap::new(),
             mention_list: None,
             new_chat: None,
+            presence: None,
+            sign_in: None,
             flash: None,
             pending: Vec::new(),
             last_local_id: 0,
@@ -507,12 +527,14 @@ impl Comrade {
                     }
                 }
             }
-            // It signs in by itself at start.
-            Event::SignedOut(why) => {
-                self.error = Some(format!(
-                    "Signed out ({why}). Close comrade and open it again to sign in."
-                ))
+            Event::Presence(status) => self.presence = Some(status),
+            Event::SignInPrompt { text, url } => {
+                self.sign_in = Some(SignInLine::Prompt { text, url })
             }
+            Event::SignedIn(result) => self.sign_in = Some(SignInLine::Done(result)),
+            // It signs in by itself at start; after, you sign in again from
+            // the foot of the chat list.
+            Event::SignedOut(why) => self.sign_in = Some(SignInLine::Needed(why)),
             Event::Error(message) => self.error = Some(message),
             // The backend turns these into their own updates; search comes
             // later.
@@ -1485,6 +1507,65 @@ impl Comrade {
     }
 }
 
+// ------------------------------------------------- presence and signing in
+
+impl Comrade {
+    fn set_status(&mut self, status: Option<Status>) {
+        self.command(Command::SetStatus(status));
+    }
+
+    fn sign_in_again(&mut self, cx: &mut Context<Self>) {
+        self.sign_in = Some(SignInLine::Waiting);
+        self.command(Command::SignIn);
+        cx.notify();
+    }
+}
+
+/// An element that opens a menu when clicked, as a button does.
+#[derive(IntoElement)]
+struct MenuTrigger {
+    base: Stateful<Div>,
+    open: bool,
+}
+
+impl MenuTrigger {
+    fn new(base: Stateful<Div>) -> Self {
+        Self { base, open: false }
+    }
+}
+
+impl Selectable for MenuTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl Styled for MenuTrigger {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for MenuTrigger {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl RenderOnce for MenuTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.base
+            .when(self.open, |base| base.bg(color(colors::HOVER)))
+    }
+}
+
+impl DropdownMenu for MenuTrigger {}
+
 /// Of a batch of updates, every chat list but the last and every message
 /// list but the last are already out of date.
 fn latest(batch: Vec<Update>) -> impl Iterator<Item = Update> {
@@ -1664,7 +1745,145 @@ impl Comrade {
                     ),
             )
             .child(list)
-            .child(self.status(cx))
+            .child(
+                div()
+                    .flex_none()
+                    // A faint edge, so a chat half scrolled away doesn't run
+                    // into it.
+                    .border_t_1()
+                    .border_color(color(colors::HOVER))
+                    .flex()
+                    .flex_col()
+                    .children(self.sign_in_line(cx))
+                    .children(self.presence_row(cx))
+                    .child(self.status(cx)),
+            )
+    }
+
+    /// Signing in again: why you need to, where, or how it went.
+    fn sign_in_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let line = self.sign_in.as_ref()?;
+        let text = |text: String, rgb: Rgb| div().text_color(color(rgb)).child(text);
+        let link = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .self_start()
+                .max_w_full()
+                .truncate()
+                .cursor_pointer()
+                .text_color(color(colors::ACCENT))
+                .hover(|style| style.underline())
+                .child(label)
+        };
+        let again = |label: &'static str| {
+            link("sign-in-again", label.into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sign_in_again(cx)))
+        };
+        let dismiss = cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.sign_in = None;
+            cx.notify();
+        });
+        let body = div()
+            .id("sign-in")
+            .px(px(20.0))
+            .pt(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .whitespace_normal();
+        Some(match line {
+            SignInLine::Needed(why) => body
+                .child(text(format!("Signed out: {why}"), colors::BAD))
+                .child(again("Sign in again")),
+            SignInLine::Waiting => {
+                body.child(text("Opening the sign-in page…".into(), colors::DIM))
+            }
+            SignInLine::Prompt { text: words, url } => {
+                let open = url.clone();
+                body.child(text(words.clone(), colors::DIM)).child(
+                    link("sign-in-url", url.clone()).on_click(move |_, _, cx| cx.open_url(&open)),
+                )
+            }
+            SignInLine::Done(Ok(())) => body
+                .cursor_pointer()
+                .child(text("Signed in.".into(), colors::DIM))
+                .on_click(dismiss),
+            SignInLine::Done(Err(why)) => body
+                .child(text(format!("Couldn't sign in: {why}"), colors::BAD))
+                .child(again("Try again")),
+        })
+    }
+
+    /// Your presence in Teams: a dot and a word, and a menu to choose it.
+    fn presence_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let status = self.presence.as_ref()?;
+        let (dot, text, rgb) = presence_line(status);
+        let chosen = match status {
+            PresenceStatus::Set { chosen, .. } => Some(*chosen),
+            _ => None,
+        };
+        let sign_in_first = matches!(status, PresenceStatus::NeedsSignIn);
+        let view = cx.weak_entity();
+        let row = div()
+            .id("presence")
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .hover(|style| style.bg(color(colors::HOVER)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(color(dot)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color(rgb))
+                    .child(text),
+            );
+        let menu = MenuTrigger::new(row).dropdown_menu_with_anchor(
+            Anchor::BottomLeft,
+            move |menu, _, _| {
+                let sign_in = || {
+                    let view = view.clone();
+                    PopupMenuItem::new("Sign in again…").on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |view, cx| view.sign_in_again(cx));
+                    })
+                };
+                let choose = |label: &'static str, status: Option<Status>| {
+                    let view = view.clone();
+                    PopupMenuItem::new(label)
+                        .checked(chosen == Some(status))
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |view, _| view.set_status(status));
+                        })
+                };
+                let mut menu = menu;
+                if sign_in_first {
+                    menu = menu.item(sign_in()).separator();
+                }
+                menu = menu.item(choose("Automatic", None));
+                for status in Status::ALL {
+                    menu = menu.item(choose(status.label(), Some(status)));
+                }
+                if !sign_in_first {
+                    menu = menu.separator().item(sign_in());
+                }
+                menu
+            },
+        );
+        Some(div().px(px(8.0)).pt(px(8.0)).child(menu))
     }
 
     fn chat_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2265,9 +2484,6 @@ impl Comrade {
             .id("status")
             .flex_none()
             .min_h(px(40.0))
-            // A faint edge, so a chat half scrolled away doesn't run into it.
-            .border_t_1()
-            .border_color(color(colors::HOVER))
             .px(px(20.0))
             .py(px(11.0))
             .flex()

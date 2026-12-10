@@ -39,6 +39,9 @@ pub struct Config {
     /// Clicks and the wheel in the terminal (rather than the terminal's
     /// own selecting and link clicking).
     pub mouse: bool,
+    /// Show you as Available in Teams while comrade runs (Away while your
+    /// desktop is idle or locked), and let you set your status.
+    pub presence: bool,
     /// `[keys]`: your changes to the default key bindings.
     pub keys: KeyBindings,
 }
@@ -101,6 +104,7 @@ struct FileConfig {
     notifications: Option<bool>,
     terminal_images: Option<bool>,
     mouse: Option<bool>,
+    presence: Option<bool>,
     #[serde(default)]
     keys: KeyBindings,
 }
@@ -117,6 +121,7 @@ impl Config {
             notifications: true,
             terminal_images: true,
             mouse: true,
+            presence: true,
             keys: KeyBindings::default(),
         };
         config.check()?;
@@ -171,6 +176,7 @@ impl Config {
             notifications: file.notifications.unwrap_or(true),
             terminal_images: file.terminal_images.unwrap_or(true),
             mouse: file.mouse.unwrap_or(true),
+            presence: file.presence.unwrap_or(true),
             keys: file.keys,
         };
         config.check()?;
@@ -206,14 +212,19 @@ impl Config {
              \n\
              # Clicks and the mouse wheel in the terminal. Hold Shift to select text\n\
              # then; false leaves the mouse to the terminal.\n\
-             mouse = {}\n",
+             mouse = {}\n\
+             \n\
+             # Show you as Available in Teams while comrade runs (Away while your\n\
+             # desktop is idle or locked), and let you set your status.\n\
+             presence = {}\n",
             self.client_id,
             self.tenant_id,
             self.listen_port,
             self.funnel_port,
             self.notifications,
             self.terminal_images,
-            self.mouse
+            self.mouse,
+            self.presence
         )
     }
 

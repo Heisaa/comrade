@@ -8,8 +8,8 @@ Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
 mark unread, key bindings, links and an Arch package (M4). The desktop
 window (M5) is in progress: see [Desktop window](#desktop-window). Both
-edit and delete your messages, write @mentions, send pictures and start
-chats.
+edit and delete your messages, write @mentions, send pictures, start chats
+and set your status in Teams.
 
 ## Try it
 
@@ -65,6 +65,7 @@ chats.
    | o | Links, files and images in the open chat | Same | |
    | e / + | | Pick a message: react, reply, edit, delete | |
    | n | New chat | New chat | |
+   | S | Your status | Your status | |
    | Ctrl+V | | | Attach the image on the clipboard |
    | ↑ | | | In an empty box: edit your newest message |
    | Tab | Write | Write | Scroll with j/k |
@@ -131,7 +132,9 @@ chats.
    others in your organization a moment later. Enter starts a chat with the
    person chosen, Tab adds them to the list for a group chat first, and
    Backspace in an empty box takes the last one off. An existing one-on-one
-   chat opens rather than a new one.
+   chat opens rather than a new one. `S` lists the statuses you can choose
+   (see [Your status in Teams](#your-status-in-teams)), and signs you in
+   again when comrade needs it.
 
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
@@ -172,8 +175,8 @@ The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
 copying text, the compose box, replying to a message with a quote, editing
-and deleting your messages, mentions, pictures, starting chats, marking
-chats read and unread, key bindings, desktop notifications and the
+and deleting your messages, mentions, pictures, starting chats, your status,
+marking chats read and unread, key bindings, desktop notifications and the
 status line work; search and the list of links and images don't yet.
 
 | Key | Does |
@@ -222,6 +225,11 @@ moment later. Click one or press Enter to add them, and start the chat with
 Start, or Enter with nothing typed. With two or more people it's a group
 chat, which you can name. An existing one-on-one chat opens rather than a
 new one.
+
+Your status shows at the foot of the chat list. Click it to choose one, or
+Automatic (see [Your status in Teams](#your-status-in-teams)). When comrade
+needs you to sign in again, for this or because the sign-in has gone, the
+foot says so, and Sign in again opens your browser.
 
 Reactions sit under their message, each emoji with how many used it; point
 at one to see who. Yours are on a light wash of the accent colour, and
@@ -317,6 +325,7 @@ find = ["/"]                         # open the search
 open_link = ["o"]                    # list the open chat's links, files and images
 react = ["e", "+"]                   # pick a message to react to, reply to, edit or delete
 new_chat = ["n"]                     # find people and start a chat
+status = ["S"]                       # choose your status, or sign in again
 
 [keys.compose]          # while writing
 send = ["enter"]
@@ -397,6 +406,29 @@ as they arrive.
 
 If port 443 is taken by another Funnel or `tailscale serve` setup, set
 `funnel_port = 8443` in the config.
+
+## Your status in Teams
+
+While comrade runs, Teams shows you as Available, and as Away while your
+desktop is idle or locked, as the official clients do. comrade keeps its own
+presence session, which Teams combines with your other devices'. When
+comrade quits, its session ends: you show as Offline unless another client is
+signed in. Before the laptop sleeps comrade ends the session too, and starts
+it again after. comrade learns that your desktop is idle or locked from
+logind. GNOME and KDE tell logind; on sway, add `idlehint 300` to your
+swayidle command. Without logind, you show as Available for as long as
+comrade runs.
+
+You can also choose a status: Busy, Do not disturb, Be right back, Appear
+away or Appear offline. This works as in Teams: it overrides every client and
+lasts a day (Busy, Do not disturb) or a week. Automatic goes back to what
+your clients say.
+
+This needs the `Presence.ReadWrite` permission, which comrade asks for when
+you sign in. A sign-in from an older comrade keeps working without it, and
+comrade offers to sign in again to add it. To keep comrade out of your
+presence, or if your tenant refuses the permission, set
+`presence = false` in the config.
 
 ## Development
 

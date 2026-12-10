@@ -20,7 +20,7 @@
 //! response to notifications, as Microsoft's polling rules require.
 
 mod listener;
-mod sleep;
+pub(crate) mod sleep;
 mod subscription;
 pub mod tailscale;
 
@@ -112,7 +112,7 @@ impl Push {
                 events,
                 listener,
                 incoming,
-                sleep: SleepWatcher::start().await,
+                sleep: SleepWatcher::start("Pause Teams notifications before sleep").await,
                 pending: HashMap::new(),
             };
             runner.run(stopped).await;

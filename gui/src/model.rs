@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use comrade_core::api::{ChatMessages, Draft, Message, Person, Reactions, edit_draft};
+use comrade_core::api::{
+    ChatMessages, Draft, Message, Person, PresenceStatus, Reactions, Status, edit_draft,
+};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::open::web_url;
@@ -576,6 +578,36 @@ pub fn mentioned(text: &str, picked: &[Person]) -> Vec<Person> {
     people
 }
 
+// ---------------------------------------------------------------- presence
+
+/// Your presence at the foot of the chat list: the dot's colour, the
+/// words, and their colour.
+pub fn presence_line(status: &PresenceStatus) -> (Rgb, String, Rgb) {
+    let dot = match status {
+        PresenceStatus::Set {
+            chosen: Some(chosen),
+            ..
+        } => match chosen {
+            Status::Available => colors::GOOD,
+            Status::Away | Status::BeRightBack => colors::WARN,
+            Status::Busy | Status::DoNotDisturb => colors::BAD,
+            Status::Offline => colors::DIM,
+        },
+        PresenceStatus::Set { away: true, .. } => colors::WARN,
+        PresenceStatus::Set { away: false, .. } => colors::GOOD,
+        PresenceStatus::NeedsSignIn | PresenceStatus::Failed { .. } => colors::DIM,
+    };
+    match (status, status.label()) {
+        (_, Some(label)) => (dot, label.to_owned(), colors::DIM),
+        (PresenceStatus::Failed { reason }, None) => (
+            dot,
+            format!("Couldn't set your status: {reason}"),
+            colors::WARN,
+        ),
+        _ => (dot, "Sign in to show your status".to_owned(), colors::DIM),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use comrade_core::store::{AttachmentRow, MessageRow};
@@ -928,6 +960,48 @@ mod tests {
         assert_eq!(mentioned("@Robin Kline only", &picked), [robin]);
         assert!(mentioned("@Robin K", &picked).is_empty(), "cut short");
         assert!(mentioned("Robin Kline", &picked).is_empty(), "no @");
+    }
+
+    #[test]
+    fn presence_colours() {
+        let set = |chosen, away| PresenceStatus::Set { chosen, away };
+        let line = |status: PresenceStatus| {
+            let (dot, text, _) = presence_line(&status);
+            (dot, text)
+        };
+        assert_eq!(line(set(None, false)), (colors::GOOD, "Available".into()));
+        assert_eq!(line(set(None, true)), (colors::WARN, "Away".into()));
+        assert_eq!(
+            line(set(Some(Status::DoNotDisturb), true)),
+            (colors::BAD, "Do not disturb".into())
+        );
+        assert_eq!(
+            line(set(Some(Status::Busy), false)),
+            (colors::BAD, "Busy".into())
+        );
+        assert_eq!(
+            line(set(Some(Status::BeRightBack), false)),
+            (colors::WARN, "Be right back".into())
+        );
+        assert_eq!(
+            line(set(Some(Status::Away), false)),
+            (colors::WARN, "Away".into())
+        );
+        assert_eq!(
+            line(set(Some(Status::Offline), false)),
+            (colors::DIM, "Offline".into())
+        );
+        assert_eq!(
+            line(PresenceStatus::NeedsSignIn),
+            (colors::DIM, "Sign in to show your status".into())
+        );
+        let (_, text, rgb) = presence_line(&PresenceStatus::Failed {
+            reason: "403".into(),
+        });
+        assert_eq!(
+            (text.as_str(), rgb),
+            ("Couldn't set your status: 403", colors::WARN)
+        );
     }
 
     #[test]
