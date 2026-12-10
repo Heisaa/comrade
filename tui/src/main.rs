@@ -2,6 +2,7 @@
 //! the commands set it up, sign in and test things.
 
 mod draw;
+mod images;
 mod keys;
 mod view;
 mod watch;

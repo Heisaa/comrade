@@ -17,10 +17,12 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui_image::sliced::{SignedPosition, SlicedImage};
 use time::{Date, OffsetDateTime};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::LOCAL_OFFSET;
+use crate::images::{Images, Want};
 use crate::keys::{Action, Context, Keymap};
 use crate::view::{Focus, LinkItem, Ui};
 
@@ -48,6 +50,19 @@ pub struct Rendered {
     /// Each message's first line.
     starts: Vec<(String, usize)>,
     links: Vec<LineLink>,
+    /// The images' layout these lines were made with.
+    layout: u64,
+    images: Vec<ImageSlot>,
+}
+
+/// The rows an image is drawn in, among the rendered lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSlot {
+    /// Its first line.
+    line: usize,
+    rows: u16,
+    url: String,
+    want: Want,
 }
 
 /// A link in the rendered lines.
@@ -452,6 +467,8 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         Some(key) => format!("Pick a chat and press {}.", key.label(true)),
         None => "Pick a chat.".to_owned(),
     };
+    let images = ui.images.as_mut();
+    let layout = images.as_ref().map_or(0, |i| i.layout);
     let Some(open) = &mut ui.open else {
         let hint = Paragraph::new(pick.dim()).alignment(Alignment::Center);
         let [_, middle, _] = Layout::vertical([
@@ -465,21 +482,26 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     };
 
     let stale = open.rendered.as_ref().is_none_or(|r| {
-        r.width != inner.width || r.version != open.version || r.highlight != open.highlight
+        r.width != inner.width
+            || r.version != open.version
+            || r.highlight != open.highlight
+            || r.layout != layout
     });
     if stale {
-        let (lines, starts, links) = render_messages(
+        let (lines, starts, links, slots) = render_with_images(
             &open.messages,
             usize::from(inner.width),
             open.highlight.as_deref(),
+            images.as_deref(),
         );
         let oldest_id = open.messages.first().map(|m| m.row.id.clone());
         // Scrolled up and new lines arrived at the bottom: keep the view
         // where it was. (Older messages arrive at the top, which already
-        // leaves it in place.)
+        // leaves it in place, and so does an image growing above.)
         if let Some(old) = &open.rendered
             && open.scroll > 0
             && old.width == inner.width
+            && old.version != open.version
             && old.oldest_id == oldest_id
         {
             open.scroll += lines.len().saturating_sub(old.lines.len());
@@ -492,6 +514,8 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             lines,
             starts,
             links,
+            layout,
+            images: slots,
         });
     }
     let Some(rendered) = &open.rendered else {
@@ -547,6 +571,36 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             };
             let y = area.y + u16::try_from(row).unwrap_or(u16::MAX);
             hyperlink(frame.buffer_mut(), area, y, link);
+        }
+    }
+    if let Some(images) = images
+        && area.width > INDENT as u16
+    {
+        // As with links: rendered line n is drawn at row n + 1 - start,
+        // which for an image can be above the top, partly or wholly.
+        let (start, shown) = (start as i64, i64::from(shown));
+        for slot in &rendered.images {
+            let row = slot.line as i64 + 1 - start;
+            if row + i64::from(slot.rows) <= 0 || row >= shown {
+                continue;
+            }
+            match images.get(&slot.url, slot.want) {
+                Some(image) => {
+                    let at = SignedPosition {
+                        x: INDENT as i16,
+                        y: i16::try_from(row).unwrap_or(i16::MIN),
+                    };
+                    frame.render_widget(SlicedImage::new(image, at), area);
+                }
+                None if row >= 0 => {
+                    let y = area.y + u16::try_from(row).unwrap_or(u16::MAX);
+                    let x = area.x + INDENT as u16;
+                    frame
+                        .buffer_mut()
+                        .set_string(x, y, "[image]", Style::new().dim());
+                }
+                None => {}
+            }
         }
     }
 }
@@ -651,17 +705,37 @@ fn pending_line(text: &str, width: usize) -> Line<'static> {
 /// per run of messages from the same person, system events on one line.
 /// Also returns where each message starts, and where the links are;
 /// `highlight` gets a bar beside it.
+#[cfg(test)]
 pub fn render_messages(
     messages: &[Message],
     width: usize,
     highlight: Option<&str>,
 ) -> (Vec<Line<'static>>, Vec<(String, usize)>, Vec<LineLink>) {
+    let rendered = render_with_images(messages, width, highlight, None);
+    (rendered.0, rendered.1, rendered.2)
+}
+
+/// [`render_messages`], with rows left for images when the terminal can
+/// draw them, and where those rows are.
+#[allow(clippy::type_complexity)]
+fn render_with_images(
+    messages: &[Message],
+    width: usize,
+    highlight: Option<&str>,
+    images: Option<&Images>,
+) -> (
+    Vec<Line<'static>>,
+    Vec<(String, usize)>,
+    Vec<LineLink>,
+    Vec<ImageSlot>,
+) {
     let today = today();
     let body_width = width.saturating_sub(INDENT).max(10);
     let indent = || Span::raw(" ".repeat(INDENT));
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut starts = Vec::with_capacity(messages.len());
     let mut links = Vec::new();
+    let mut slots = Vec::new();
     let mut prev: Option<&Message> = None;
     let mut finish = |lines: &mut Vec<Line<'static>>, row: &MessageRow, first: usize| {
         starts.push((row.id.clone(), first));
@@ -764,7 +838,37 @@ pub fn render_messages(
             for runs in html::styled_lines(&row.body_html, body_width, &m.mentions_you) {
                 let mut spans = vec![indent()];
                 let mut col = INDENT;
+                let mut image = false;
                 for run in runs {
+                    if let (Some(images), Some(inline)) = (images, &run.style.image) {
+                        // Rows of its own, after any text before it.
+                        if spans.len() > 1 {
+                            lines.push(Line::from(std::mem::replace(&mut spans, vec![indent()])));
+                        }
+                        col = INDENT;
+                        let want =
+                            images.want(inline, u16::try_from(body_width).unwrap_or(u16::MAX));
+                        let rows = match want {
+                            _ if images.failed(&inline.url) => 1,
+                            Want::Exact(size) => size.height,
+                            // "[image]" until it's here and its size known.
+                            Want::Fit { .. } => 1,
+                        };
+                        slots.push(ImageSlot {
+                            line: lines.len(),
+                            rows,
+                            url: inline.url.clone(),
+                            want,
+                        });
+                        lines.extend((0..rows).map(|_| Line::from(vec![indent()])));
+                        image = true;
+                        continue;
+                    }
+                    let mut run = run;
+                    if image && spans.len() == 1 {
+                        // Text after an image starts at the edge, as above it.
+                        run.text = run.text.trim_start().to_owned();
+                    }
                     let width = run.text.width();
                     if let Some(url) = run.style.link.as_deref().and_then(web_url) {
                         links.push(LineLink {
@@ -778,7 +882,10 @@ pub fn render_messages(
                     col += width;
                     spans.push(Span::styled(run.text, run_style(&run.style)));
                 }
-                lines.push(Line::from(spans));
+                let blank = spans[1..].iter().all(|s| s.content.trim().is_empty());
+                if !(image && blank) {
+                    lines.push(Line::from(spans));
+                }
             }
             for attachment in &row.attachments {
                 let Some(placeholder) = attachment.placeholder() else {
@@ -820,7 +927,7 @@ pub fn render_messages(
         finish(&mut lines, row, first);
         prev = Some(m);
     }
-    (lines, starts, links)
+    (lines, starts, links, slots)
 }
 
 /// A message's reactions, under it: "👍 2  🎉 1", yours in the accent.
@@ -1609,6 +1716,144 @@ mod tests {
 
         ui.links = Some(Links::new(Vec::new(), Focus::Messages));
         assert!(screen(&mut ui, 100, 16).contains("Nothing to open in the messages loaded."));
+    }
+
+    #[test]
+    fn images_take_rows_of_their_own() {
+        use crate::images::Images;
+        use ratatui_image::picker::Picker;
+
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let now = comrade_core::timestamp::now_ms();
+        let html =
+            r#"<p>Look:<img src="https://example.com/a.png" width="80" height="80">nice</p>"#;
+        let messages = [message("1", robin(), now, html)];
+        let (images, _done) = Images::new(Picker::halfblocks());
+
+        // Without images: as before.
+        let (lines, _, _) = render_messages(&messages, 60, None);
+        assert!(text(&lines).iter().any(|l| l.contains("Look:[image]nice")));
+
+        // 80×80 px in 10×20 px cells: 8 columns, 4 rows.
+        let (lines, _, _, slots) = render_with_images(&messages, 60, None, Some(&images));
+        let shown = text(&lines);
+        let look = shown.iter().position(|l| l.trim() == "Look:").unwrap();
+        assert_eq!(
+            slots,
+            [ImageSlot {
+                line: look + 1,
+                rows: 4,
+                url: "https://example.com/a.png".into(),
+                want: Want::Exact(ratatui::layout::Size::new(8, 4)),
+            }]
+        );
+        assert!(
+            shown[look + 1..look + 5]
+                .iter()
+                .all(|l| l.trim().is_empty())
+        );
+        assert_eq!(shown[look + 5].trim(), "nice");
+
+        // Wider than the messages: made smaller to fit.
+        let wide = [message(
+            "1",
+            robin(),
+            now,
+            r#"<img src="https://example.com/b.png" width="2000" height="1000">"#,
+        )];
+        let (_, _, _, slots) = render_with_images(&wide, 47, None, Some(&images));
+        assert_eq!(
+            slots[0].want,
+            Want::Exact(ratatui::layout::Size::new(40, 10))
+        );
+    }
+
+    #[test]
+    fn images_are_drawn_and_cut_at_the_top() {
+        use crate::images::{Images, tests::png};
+        use crate::view::OpenChat;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui_image::picker::Picker;
+
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let now = comrade_core::timestamp::now_ms();
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.com/a.png";
+        let html = format!(r#"<p>Look:</p><img src="{url}" width="80" height="80"><p>nice</p>"#);
+        let mut ui = Ui::new();
+        let mut open = OpenChat::new("c".into());
+        open.messages = vec![message("1", robin(), now, &html)];
+        ui.open = Some(open);
+        ui.focus = Focus::Messages;
+        let (images, _done) = Images::new(Picker::halfblocks());
+        ui.images = Some(images);
+
+        // Not here yet: a placeholder, and it's asked for.
+        let shown = screen(&mut ui, 110, 16);
+        assert!(shown.contains("[image]"), "{shown}");
+        let images = ui.images.as_mut().unwrap();
+        assert_eq!(images.wanted(), [url]);
+
+        let want = Want::Exact(ratatui::layout::Size::new(8, 4));
+        images.ready_now(url, png(dir.path(), 80, 80), want);
+        // How many cells of each row are the image's colours, and its text.
+        let draw = |ui: &mut Ui| {
+            let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+            terminal.draw(|f| draw(f, ui)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let coloured = |c: &ratatui::buffer::Cell| {
+                [c.fg, c.bg].iter().any(|c| matches!(c, Color::Rgb(..)))
+            };
+            (0..16)
+                .map(|y| {
+                    let cells = (0..110).map(|x| &buffer[(x, y)]);
+                    let image = cells.clone().filter(|c| coloured(c)).count();
+                    let text: String = cells.map(|c| c.symbol()).collect();
+                    (image, text)
+                })
+                .collect::<Vec<_>>()
+        };
+        // More messages below, so that it can be scrolled past.
+        let open = ui.open.as_mut().unwrap();
+        for i in 2..20 {
+            let id = i.to_string();
+            open.messages
+                .push(message(&id, robin(), now + i, &format!("<p>more {i}</p>")));
+        }
+        open.version += 1;
+        draw(&mut ui);
+        // Scrolled so that rendered line `line` is at the top.
+        let scroll_to = |ui: &mut Ui, line: usize| {
+            let height = ui.page_height;
+            let open = ui.open.as_mut().unwrap();
+            let total = open.rendered.as_ref().unwrap().lines.len() + 1;
+            open.scroll = total - height - (line + 1);
+        };
+        let line = ui.open.as_ref().unwrap().rendered.as_ref().unwrap().images[0].line;
+
+        scroll_to(&mut ui, line - 1);
+        let rows = draw(&mut ui);
+        let image: Vec<usize> = rows.iter().map(|r| r.0).filter(|&n| n > 0).collect();
+        assert_eq!(image, [8, 8, 8, 8], "{rows:#?}");
+        let first = rows.iter().position(|r| r.0 > 0).unwrap();
+        assert!(rows[first - 1].1.contains("Look:"), "{rows:#?}");
+        assert!(rows[first + 4].1.contains("nice"), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.1.contains("[image]")));
+
+        // Half of it above the top: its lower half.
+        scroll_to(&mut ui, line + 2);
+        let rows = draw(&mut ui);
+        let image: Vec<usize> = rows.iter().map(|r| r.0).filter(|&n| n > 0).collect();
+        assert_eq!(image, [8, 8], "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.1.contains("Look:")), "{rows:#?}");
+        let first = rows.iter().position(|r| r.0 > 0).unwrap();
+        assert_eq!(first, 1, "just below the border: {rows:#?}");
+        assert!(rows[first + 2].1.contains("nice"), "{rows:#?}");
+
+        // Wholly above: gone.
+        scroll_to(&mut ui, line + 5);
+        assert!(draw(&mut ui).iter().all(|r| r.0 == 0));
     }
 
     fn robin() -> Sender {

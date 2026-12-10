@@ -24,11 +24,14 @@ use crossterm::event::{
 use futures_util::StreamExt;
 use ratatui::style::Style;
 use ratatui::widgets::ListState;
+use ratatui_image::picker::Picker;
 use ratatui_textarea::{TextArea, WrapMode};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::App;
 use crate::draw::{self, Rendered};
+use crate::images::{Encoded, Images};
 use crate::keys::{Action, Context, Keymap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,9 @@ pub struct Ui {
     /// Rows the message pane showed last time, for paging.
     pub page_height: usize,
     pub keys: Keymap,
+    /// Images in messages, when the terminal can draw them and the config
+    /// doesn't turn them off.
+    pub images: Option<Images>,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Vec<String>>,
     notifier: Option<Arc<DesktopNotifier>>,
@@ -247,6 +253,28 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     );
 
     let mut terminal = ratatui::try_init()?;
+    // Which image protocol the terminal speaks and its font's size in
+    // pixels, asked before anything else can answer on stdin. Not the
+    // Linux console's: its colours are too few for images.
+    let console = matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb"));
+    let images = if app.config.terminal_images && !console {
+        match Picker::from_query_stdio() {
+            Ok(picker) => {
+                tracing::info!(
+                    "images: {:?}, font {:?}",
+                    picker.protocol_type(),
+                    picker.font_size()
+                );
+                Some(Images::new(picker))
+            }
+            Err(e) => {
+                tracing::warn!("no images: the terminal didn't say how ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut stdout = std::io::stdout();
     // Pasted text arrives as one event, so its newlines don't send it.
     let _ = crossterm::execute!(stdout, EnableFocusChange, EnableBracketedPaste);
@@ -261,7 +289,7 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     // Save the window title, to put it back on exit (xterm's title stack;
     // terminals without one ignore this).
     let _ = write!(stdout, "{SAVE_TITLE}").and_then(|()| stdout.flush());
-    let result = event_loop(&mut terminal, &api, &mut events, notifier, keys).await;
+    let result = event_loop(&mut terminal, &api, &mut events, notifier, keys, images).await;
     let _ = write!(stdout, "{RESTORE_TITLE}").and_then(|()| stdout.flush());
     if enhanced {
         let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
@@ -299,10 +327,16 @@ async fn event_loop(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
     notifier: Option<Arc<DesktopNotifier>>,
     keys: Keymap,
+    images: Option<(Images, UnboundedReceiver<Encoded>)>,
 ) -> Result<()> {
     let mut ui = Ui::new();
     ui.notifier = notifier;
     ui.keys = keys;
+    let mut encoded = None;
+    if let Some((images, done)) = images {
+        ui.images = Some(images);
+        encoded = Some(done);
+    }
     // The Linux console would print the link codes.
     ui.hyperlinks = !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb"));
     let mut input = EventStream::new();
@@ -325,6 +359,16 @@ async fn event_loop(
             event = events.recv() => match event {
                 Some(event) => ui.on_event(event, api),
                 None => return Err(Error::Push("the core stopped".into())),
+            },
+            Some(done) = async {
+                match &mut encoded {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(images) = &mut ui.images {
+                    images.encoded(done);
+                }
             },
             _ = terminate.recv() => return Ok(()),
             _ = hangup.recv() => return Ok(()),
@@ -375,6 +419,7 @@ impl Ui {
             last_local_id: 0,
             quit: false,
             redraw: false,
+            images: None,
         }
     }
 
@@ -464,8 +509,11 @@ impl Ui {
             }
             Event::Push(status) => self.push = Some(status),
             Event::Sync(status) => self.sync = Some(status),
-            // The terminal doesn't show images; it never asks for them.
-            Event::ImageFetched { .. } => {}
+            Event::ImageFetched { url, result } => {
+                if let Some(images) = &mut self.images {
+                    images.fetched(url, result);
+                }
+            }
             Event::SignedOut(why) => {
                 self.error = Some(format!("Signed out ({why}). Quit and run `comrade login`."))
             }
@@ -896,6 +944,9 @@ impl Ui {
 
     /// Ask for older messages when the draw reached the top.
     fn after_draw(&mut self, api: &Api) {
+        if let Some(images) = &mut self.images {
+            images.after_draw(api);
+        }
         let Some(open) = &mut self.open else { return };
         if open.wants_older && !open.older_requested && !open.at_start && !open.loading_older {
             open.older_requested = true;

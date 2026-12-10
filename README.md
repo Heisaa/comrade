@@ -102,9 +102,18 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    for 30 days. comrade opens only web and email links, and only PNG, JPEG,
    GIF, WebP and BMP images.
 
+   Images are also drawn in the messages, when the terminal can show them:
+   with kitty's image protocol (kitty, Ghostty), iTerm2's (WezTerm, iTerm2)
+   or sixels (foot), and in coloured half blocks in other terminals. comrade
+   asks the terminal which it speaks when it starts. Each image takes the
+   rows the size Teams showed it at needs, at most 20 and as wide as the
+   messages, and is downloaded when it comes into view (GIFs stand still).
+   Inside tmux they need `set -g allow-passthrough on`, or they fall back to
+   half blocks; `terminal_images = false` in the config turns them off.
+
 Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more),
-images you opened (or the window showed) in `~/.cache/comrade/images/`.
+images comrade showed or opened in `~/.cache/comrade/images/`.
 The refresh token is kept in the Secret Service keyring, or in
 `~/.local/state/comrade/refresh-token` (mode 0600) when no keyring is running.
 

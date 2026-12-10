@@ -17,6 +17,8 @@ clap.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
+ratatui-image.workspace = true
+image.workspace = true
 ratatui-textarea.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 tokio.workspace = true

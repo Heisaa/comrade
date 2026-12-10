@@ -18,7 +18,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
 - Reacting and marking messages important or urgent (both are shown), writing @mentions, replying to a specific message in the terminal (the desktop window does)
-- Saving attachments to disk; uploading files; images shown in the terminal (the GPUI frontend will show them)
+- Saving attachments to disk; uploading files; animated GIFs in the terminal
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
 
@@ -131,7 +131,8 @@ comrade/
 │   └── tests/fixtures/ # saved Graph JSON
 ├── tui/src/           # package comrade-tui, binary comrade: main.rs (commands),
 │                       # view.rs (state, input), keys.rs (key bindings),
-│                       # draw.rs (drawing), watch.rs
+│                       # draw.rs (drawing), images.rs (images in the
+│                       # messages), watch.rs
 ├── packaging/arch/     # PKGBUILD for comrade-git
 └── gui/src/           # package comrade-gui (M5): lib.rs (startup), backend.rs
                         # (core on tokio), model.rs (view rows), window.rs (views)
@@ -180,7 +181,7 @@ Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [l
 - **Timestamps:** parse every timestamp and store milliseconds since the epoch. Graph varies fractional-second precision even within one message (`"…18:19:52Z"` next to `"…18:19:52.105Z"`), so comparing them as strings gives wrong answers.
 - **Message bodies are HTML.** Store the raw HTML, and a plain-text rendering (`html2text`) for search. For display, map `html2text`'s rich annotations to ratatui styles so code blocks, bold text and links look like the mockups. Mentions arrive as `<at id="0">Name</at>` tags.
 - **Senders:** `from` is null for system events (member added, chat renamed, call ended) and holds `application` instead of `user` for bots. Model it as an enum, and show system events as dim one-line entries.
-- **Attachments, cards and inline images:** show placeholders such as `[file: report.pdf]` or `[card]`. Inline images point at `hostedContents` URLs that need the access token to fetch.
+- **Attachments, cards and inline images:** show placeholders such as `[file: report.pdf]` or `[card]`. Inline images point at `hostedContents` URLs that need the access token to fetch; both frontends draw them (the terminal through ratatui-image) and fall back to `[image]`.
 - **Message filters only apply** when `$orderby` and `$filter` use the same property; otherwise Graph silently ignores the filter. Add a unit test that builds each URL.
 - **Rate limits:** listing chats is limited to 1 request per second per user, and reading or posting messages to 1 per second per chat ([Teams service limits](https://learn.microsoft.com/en-us/graph/throttling-limits)). Notifications are debounced per chat, so a burst of messages costs one fetch, and the first-run backfill fetches at most 4 chats at a time.
 - **Unknown fields:** don't use `deny_unknown_fields`; Graph adds properties over time.
@@ -386,6 +387,7 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Reactions and importance: the core keeps each message's `reactions` (old clients' `like`, `heart`… as their emoji, custom ones by name) and `importance`, and sends each message's reactions by emoji with who made them; Graph usually leaves out reactors' names, so they come from the cache's users. Both frontends show them: the terminal a red IMPORTANT! or URGENT! line above the message and "👍 2  🎉 1" under it, the window the label next to the time and a pill per emoji with the names on hover, yours on a wash of the accent; urgent notifications start with "Urgent:". Schema v4 adds the columns, and chats already cached fetch their newest page once more on their next fetch, as only changes are fetched after the first time (that also fills in quotes in recent replies)
 - [ ] Search, and the list of links and images
 - [x] Images in messages: the core keeps each `<img>`'s address and the size Teams gave it, and `Command::FetchImage` downloads it into the image cache (Teams' own with the token, Giphy's GIFs without; other sites refused) four at a time. The window asks only for images on screen, reserves their space from that size so nothing jumps, decodes and scales them down to their shown size off the UI thread (GIFs and WebPs keep their animation up to 12 MB), keeps at most 64 MB decoded, longest unseen let go first and freed from the GPU's atlas too, and opens one full size on a click. Images without alt text now show as `[image]` in the TUI too
+- [x] Images in the terminal: ratatui-image 12 (without chafa, which would need the C library) draws them with kitty's protocol, iTerm2's, sixels or half blocks, whichever the terminal answers to when comrade asks at startup (before keys are read, as the answer comes on stdin; the Linux console gets none). An image takes rows of its own, as many as the size Teams gave it needs in the terminal's font, scaled down to at most 20 rows and the messages' width; without a size it's one `[image]` line until it's decoded, then laid out again. Only images on screen are fetched (`Command::FetchImage`, as for the window); each is decoded and encoded for its cells on a blocking thread, and again when the window's width changes. At most 16 are kept encoded, longest unseen first to go. `SlicedImage` draws the rows that are on screen, so one half scrolled off is cut at the pane's edge. An image that can't be fetched or decoded collapses to `[image]`. `terminal_images = false` turns it off
 - [x] Select and copy message text: each paragraph is a `MessageText` element (gui/src/text.rs), styled runs that take part in gpui-base's window selection, which gpui-component's `Root` already draws and copies on Ctrl+C (the compose box hands Ctrl+C on when nothing in it is selected). A drag selects across messages, a double click a word, a triple click a paragraph, and a click on a link still opens it while a drag from one selects. The selection also goes to the primary selection for a middle click, read two frames after the mouse comes up, as a paragraph works out its selected text only in the frame after the selection reaches it. It covers what's on screen: gpui-base drops a selection once a paragraph at either end of it is no longer drawn, and the message list draws only the rows on screen, so scrolling clears it and a drag past the edge doesn't scroll. Selecting across a scroll would need the whole list to be one selection participant
 - [ ] Package it
 

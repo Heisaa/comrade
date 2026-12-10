@@ -34,6 +34,8 @@ pub struct Config {
     pub funnel_port: u16,
     /// Desktop notifications for new messages.
     pub notifications: bool,
+    /// Images in messages, in terminals that can show them.
+    pub terminal_images: bool,
     /// `[keys]`: your changes to the default key bindings.
     pub keys: KeyBindings,
 }
@@ -91,6 +93,7 @@ struct FileConfig {
     listen_port: Option<u16>,
     funnel_port: Option<u16>,
     notifications: Option<bool>,
+    terminal_images: Option<bool>,
     #[serde(default)]
     keys: KeyBindings,
 }
@@ -105,6 +108,7 @@ impl Config {
             listen_port: DEFAULT_LISTEN_PORT,
             funnel_port: DEFAULT_FUNNEL_PORT,
             notifications: true,
+            terminal_images: true,
             keys: KeyBindings::default(),
         };
         config.check()?;
@@ -157,6 +161,7 @@ impl Config {
             listen_port: file.listen_port.unwrap_or(DEFAULT_LISTEN_PORT),
             funnel_port: file.funnel_port.unwrap_or(DEFAULT_FUNNEL_PORT),
             notifications: file.notifications.unwrap_or(true),
+            terminal_images: file.terminal_images.unwrap_or(true),
             keys: file.keys,
         };
         config.check()?;
@@ -184,8 +189,17 @@ impl Config {
              funnel_port = {}\n\
              \n\
              # Desktop notifications for new messages in chats you're not looking at.\n\
-             notifications = {}\n",
-            self.client_id, self.tenant_id, self.listen_port, self.funnel_port, self.notifications
+             notifications = {}\n\
+             \n\
+             # Images in messages, in terminals that can show them (kitty, sixel,\n\
+             # iTerm2), and in coloured blocks in the others.\n\
+             terminal_images = {}\n",
+            self.client_id,
+            self.tenant_id,
+            self.listen_port,
+            self.funnel_port,
+            self.notifications,
+            self.terminal_images
         )
     }
 
