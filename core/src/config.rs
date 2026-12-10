@@ -36,6 +36,9 @@ pub struct Config {
     pub notifications: bool,
     /// Images in messages, in terminals that can show them.
     pub terminal_images: bool,
+    /// Clicks and the wheel in the terminal (rather than the terminal's
+    /// own selecting and link clicking).
+    pub mouse: bool,
     /// `[keys]`: your changes to the default key bindings.
     pub keys: KeyBindings,
 }
@@ -94,6 +97,7 @@ struct FileConfig {
     funnel_port: Option<u16>,
     notifications: Option<bool>,
     terminal_images: Option<bool>,
+    mouse: Option<bool>,
     #[serde(default)]
     keys: KeyBindings,
 }
@@ -109,6 +113,7 @@ impl Config {
             funnel_port: DEFAULT_FUNNEL_PORT,
             notifications: true,
             terminal_images: true,
+            mouse: true,
             keys: KeyBindings::default(),
         };
         config.check()?;
@@ -162,6 +167,7 @@ impl Config {
             funnel_port: file.funnel_port.unwrap_or(DEFAULT_FUNNEL_PORT),
             notifications: file.notifications.unwrap_or(true),
             terminal_images: file.terminal_images.unwrap_or(true),
+            mouse: file.mouse.unwrap_or(true),
             keys: file.keys,
         };
         config.check()?;
@@ -193,13 +199,18 @@ impl Config {
              \n\
              # Images in messages, in terminals that can show them (kitty, sixel,\n\
              # iTerm2), and in coloured blocks in the others.\n\
-             terminal_images = {}\n",
+             terminal_images = {}\n\
+             \n\
+             # Clicks and the mouse wheel in the terminal. Hold Shift to select text\n\
+             # then; false leaves the mouse to the terminal.\n\
+             mouse = {}\n",
             self.client_id,
             self.tenant_id,
             self.listen_port,
             self.funnel_port,
             self.notifications,
-            self.terminal_images
+            self.terminal_images,
+            self.mouse
         )
     }
 

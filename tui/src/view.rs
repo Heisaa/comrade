@@ -19,9 +19,11 @@ use comrade_core::{Error, Result};
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
     Event as Input, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use futures_util::StreamExt;
+use ratatui::layout::Position;
 use ratatui::style::Style;
 use ratatui::widgets::ListState;
 use ratatui_image::picker::Picker;
@@ -30,7 +32,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::App;
-use crate::draw::{self, Rendered};
+use crate::draw::{self, Areas, Rendered, Target};
 use crate::images::{Encoded, Images};
 use crate::keys::{Action, Context, Keymap};
 
@@ -72,6 +74,8 @@ pub struct Ui {
     /// Images in messages, when the terminal can draw them and the config
     /// doesn't turn them off.
     pub images: Option<Images>,
+    /// Where the last draw put things, for the mouse.
+    pub areas: Areas,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Vec<String>>,
     notifier: Option<Arc<DesktopNotifier>>,
@@ -286,11 +290,25 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .is_ok();
+    let mouse = app.config.mouse;
+    if mouse {
+        let _ = write!(stdout, "{MOUSE_ON}").and_then(|()| stdout.flush());
+        // A panic restores the terminal (ratatui's hook); the mouse too, or
+        // the shell would get the clicks.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = write!(std::io::stdout(), "{MOUSE_OFF}");
+            hook(info);
+        }));
+    }
     // Save the window title, to put it back on exit (xterm's title stack;
     // terminals without one ignore this).
     let _ = write!(stdout, "{SAVE_TITLE}").and_then(|()| stdout.flush());
     let result = event_loop(&mut terminal, &api, &mut events, notifier, keys, images).await;
     let _ = write!(stdout, "{RESTORE_TITLE}").and_then(|()| stdout.flush());
+    if mouse {
+        let _ = write!(stdout, "{MOUSE_OFF}").and_then(|()| stdout.flush());
+    }
     if enhanced {
         let _ = crossterm::execute!(stdout, PopKeyboardEnhancementFlags);
     }
@@ -303,6 +321,14 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
     println!(" done.");
     result
 }
+
+/// Lines the wheel scrolls the messages by, per step.
+const WHEEL_LINES: usize = 3;
+
+/// Report clicks and the wheel (1000), in SGR form (1006), but not every
+/// move of the mouse.
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
 
 /// Push and pop the window title (XTWINOPS 22 and 23).
 const SAVE_TITLE: &str = "\x1b[22;0t";
@@ -420,6 +446,7 @@ impl Ui {
             quit: false,
             redraw: false,
             images: None,
+            areas: Areas::default(),
         }
     }
 
@@ -545,6 +572,7 @@ impl Ui {
                 }
                 self.search_changed(api);
             }
+            Input::Mouse(mouse) => self.on_mouse(mouse, api),
             Input::FocusGained => {
                 self.window_focused = true;
                 self.mark_read_if_looking(api);
@@ -553,6 +581,110 @@ impl Ui {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Clicks and the wheel, on what the last draw put there.
+    pub fn on_mouse(&mut self, mouse: MouseEvent, api: &Api) {
+        // The Funnel approval covers everything until it's dealt with.
+        if matches!(self.push, Some(PushStatus::ApproveFunnel { .. })) {
+            return;
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.wheel(at, true, api),
+            MouseEventKind::ScrollDown => self.wheel(at, false, api),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.error = None;
+                self.click(at, api);
+            }
+            _ => {}
+        }
+    }
+
+    /// The wheel scrolls the messages, or moves through the list it's over.
+    fn wheel(&mut self, at: Position, up: bool, api: &Api) {
+        let over = |area: Option<ratatui::layout::Rect>| area.is_some_and(|a| a.contains(at));
+        if self.links.is_some() {
+            if over(self.areas.links) {
+                let action = if up { Action::LinkUp } else { Action::LinkDown };
+                self.links_action(action, api);
+            }
+        } else if over(self.areas.chats) {
+            self.chat_list_action(if up { Action::Up } else { Action::Down }, api);
+        } else if over(self.areas.search) {
+            let action = if up {
+                Action::ResultUp
+            } else {
+                Action::ResultDown
+            };
+            self.search_action(action, api);
+        } else if over(self.areas.messages) {
+            for _ in 0..WHEEL_LINES {
+                self.scroll(if up { Action::Up } else { Action::Down }, api);
+            }
+        }
+    }
+
+    /// A click opens a chat, a search hit, a link or an image, or puts
+    /// you where you clicked.
+    fn click(&mut self, at: Position, api: &Api) {
+        let areas = self.areas.clone();
+        let over = |area: Option<ratatui::layout::Rect>| area.is_some_and(|a| a.contains(at));
+        if let Some(links) = &mut self.links {
+            match areas.link_list.and_then(|l| l.index_at(at)) {
+                Some(index) => {
+                    links.list.select(Some(index));
+                    self.links_action(Action::Follow, api);
+                }
+                None if !over(areas.links) => self.close_links(),
+                None => {}
+            }
+            return;
+        }
+        if over(areas.chats) {
+            match areas.chat_list.and_then(|l| l.index_at(at)) {
+                Some(index) => {
+                    self.list.select(Some(index));
+                    self.open_selected(api);
+                }
+                None => self.focus = Focus::Chats,
+            }
+        } else if over(areas.search) {
+            let hit = areas.search_list.and_then(|l| l.index_at(at));
+            match (hit, &mut self.search) {
+                (Some(index), Some(search)) => {
+                    search.list.select(Some(index));
+                    self.search_action(Action::Show, api);
+                }
+                _ => self.focus = Focus::Search,
+            }
+        } else if over(areas.compose) && self.open.is_some() {
+            self.focus = Focus::Compose;
+            self.mark_read_if_looking(api);
+        } else if over(areas.messages) && self.open.is_some() {
+            let target = areas
+                .message_lines
+                .and_then(|l| l.line_at(at))
+                .and_then(|(line, col)| {
+                    let rendered = self.open.as_ref()?.rendered.as_ref()?;
+                    rendered.target_at(line, col)
+                });
+            match target {
+                // Opening something leaves you where you were (writing,
+                // say).
+                Some(Target::Link(url)) => {
+                    let what = opener::site(&url).unwrap_or_else(|| "email".into());
+                    api.send(Command::Open { url: url.clone() });
+                    self.opening = Some((url, what));
+                }
+                Some(Target::Image(url)) if web_url(&url).is_some() => {
+                    api.send(Command::Open { url: url.clone() });
+                    self.opening = Some((url, "image".into()));
+                }
+                _ => self.focus = Focus::Messages,
+            }
+            self.mark_read_if_looking(api);
+        }
     }
 
     pub fn on_key(&mut self, key: KeyEvent, api: &Api) {
@@ -1183,13 +1315,12 @@ mod tests {
         assert!(ui.looking_at().is_none(), "so it isn't marked read again");
     }
 
-    #[tokio::test]
-    async fn the_link_list_opens_what_you_pick() {
+    /// A message in chat "a", from you or from Robin.
+    fn message(id: &str, at: i64, mine: bool, html: &str) -> Message {
         use comrade_core::graph::models::Sender;
-        use comrade_core::store::{AttachmentRow, MessageRow};
+        use comrade_core::store::MessageRow;
 
-        let (api, mut sent) = Api::detached();
-        let message = |id: &str, at: i64, mine: bool, html: &str| Message {
+        Message {
             row: MessageRow {
                 chat_id: "a".into(),
                 id: id.into(),
@@ -1216,7 +1347,124 @@ mod tests {
             mentions_you: Vec::new(),
             quote: None,
             reactions: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mouse_clicks_and_scrolls() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+
+        let _ = crate::LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let (api, mut sent) = Api::detached();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut draw = |ui: &mut Ui| {
+            terminal.draw(|f| draw::draw(f, ui)).unwrap();
+            terminal.backend().buffer().clone()
         };
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let click = |column, row| mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+        let up = |column, row| mouse(MouseEventKind::ScrollUp, column, row);
+        let down = |column, row| mouse(MouseEventKind::ScrollDown, column, row);
+        // Where `text` is drawn.
+        let find = |buffer: &Buffer, text: &str| {
+            (0..buffer.area.height)
+                .find_map(|y| {
+                    let row: String = (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol().to_owned())
+                        .collect();
+                    let x = row.find(text)?;
+                    Some((row[..x].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("{text:?} isn't drawn"))
+        };
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a"), chat("b"), chat("c")];
+        draw(&mut ui);
+
+        // Each chat takes two rows below the border: b's are 3 and 4.
+        ui.on_mouse(click(5, 4), &api);
+        assert_eq!(ui.open.as_ref().map(|o| o.id.as_str()), Some("b"));
+        assert_eq!(ui.focus, Focus::Compose);
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            Command::OpenChat {
+                chat_id: "b".into()
+            }
+        );
+        // The wheel over the list goes through it.
+        ui.on_mouse(down(5, 4), &api);
+        assert_eq!(ui.list.selected(), Some(2));
+        ui.on_mouse(up(5, 4), &api);
+        assert_eq!(ui.list.selected(), Some(1));
+
+        let open = ui.open.as_mut().unwrap();
+        open.messages = (1..40)
+            .map(|i| message(&i.to_string(), i * 1000, false, &format!("<p>line {i}</p>")))
+            .collect();
+        let pr = "https://github.com/o/r/pull/1";
+        let html = format!(r#"<p>See <a href="{pr}">the PR</a></p>"#);
+        open.messages.push(message("40", 40_000, false, &html));
+        open.version += 1;
+        let buffer = draw(&mut ui);
+        while sent.try_recv().is_ok() {}
+
+        // A link opens, and you stay where you were.
+        let (x, y) = find(&buffer, "the PR");
+        ui.on_mouse(click(x + 2, y), &api);
+        assert_eq!(sent.try_recv().unwrap(), Command::Open { url: pr.into() });
+        assert_eq!(ui.focus, Focus::Compose);
+        // Beside it: nothing opens, and the messages get the focus.
+        ui.on_mouse(click(x - 2, y), &api);
+        assert!(sent.try_recv().is_err());
+        assert_eq!(ui.focus, Focus::Messages);
+
+        // The wheel scrolls the messages, three lines a step.
+        let (x, y) = find(&buffer, "line 30");
+        ui.on_mouse(up(x, y), &api);
+        ui.on_mouse(up(x, y), &api);
+        assert_eq!(ui.open.as_ref().unwrap().scroll, 6);
+        ui.on_mouse(down(x, y), &api);
+        assert_eq!(ui.open.as_ref().unwrap().scroll, 3);
+        let buffer = draw(&mut ui);
+        assert!(find(&buffer, "line 30").1 > y, "drawn lower down");
+
+        let compose = ui.areas.compose.unwrap();
+        ui.on_mouse(click(compose.x + 3, compose.y + 1), &api);
+        assert_eq!(ui.focus, Focus::Compose);
+
+        // The list of links: a click on one opens it, one beside the list
+        // closes it.
+        ui.focus = Focus::Messages;
+        ui.on_key(KeyEvent::from(KeyCode::Char('o')), &api);
+        draw(&mut ui);
+        let list = ui.areas.links.unwrap();
+        ui.on_mouse(click(list.x + 3, list.y + 1), &api);
+        assert_eq!(sent.try_recv().unwrap(), Command::Open { url: pr.into() });
+        assert!(ui.links.is_none());
+        ui.on_key(KeyEvent::from(KeyCode::Char('o')), &api);
+        draw(&mut ui);
+        ui.on_mouse(click(1, 1), &api);
+        assert_eq!((ui.links.is_none(), ui.focus), (true, Focus::Messages));
+        assert!(sent.try_recv().is_err());
+        assert_eq!(
+            ui.open.as_ref().unwrap().id,
+            "b",
+            "the click only closed it"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_link_list_opens_what_you_pick() {
+        use comrade_core::store::AttachmentRow;
+
+        let (api, mut sent) = Api::detached();
         let image = "https://graph.microsoft.com/v1.0/chats/a/messages/2/hostedContents/x/$value";
         let mut newer = message(
             "2",

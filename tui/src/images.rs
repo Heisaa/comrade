@@ -35,6 +35,16 @@ pub enum Want {
     Fit { max_cols: u16 },
 }
 
+impl Want {
+    /// The columns it's drawn in: "[image]" until its size is known.
+    pub fn cols(self) -> u16 {
+        match self {
+            Want::Exact(size) => size.width,
+            Want::Fit { .. } => 7,
+        }
+    }
+}
+
 pub struct Images {
     picker: Picker,
     states: HashMap<String, State>,

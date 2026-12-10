@@ -13,7 +13,7 @@ use comrade_core::store::{
 };
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
@@ -40,6 +40,80 @@ const NAME_COLORS: [Color; 6] = [
     Color::LightCyan,
 ];
 
+/// Where the last draw put things, for the mouse.
+#[derive(Debug, Clone, Default)]
+pub struct Areas {
+    /// The chat list's pane, and its chats.
+    pub chats: Option<Rect>,
+    pub chat_list: Option<ListArea>,
+    /// The search pane, its query line and its results.
+    pub search: Option<Rect>,
+    pub search_input: Option<Rect>,
+    pub search_list: Option<ListArea>,
+    /// The messages' pane, with the compose box in it.
+    pub messages: Option<Rect>,
+    pub message_lines: Option<MessageLines>,
+    pub compose: Option<Rect>,
+    /// The list of links over the messages, and its items.
+    pub links: Option<Rect>,
+    pub link_list: Option<ListArea>,
+}
+
+/// A drawn list: which item each row shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListArea {
+    area: Rect,
+    /// The first item shown.
+    offset: usize,
+    /// Each item's rows.
+    heights: Vec<usize>,
+}
+
+impl ListArea {
+    /// The item drawn at `at`.
+    pub fn index_at(&self, at: Position) -> Option<usize> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        let row = usize::from(at.y - self.area.y);
+        let mut top = 0;
+        for (i, height) in self.heights.iter().enumerate().skip(self.offset) {
+            if row < top + height {
+                return Some(i);
+            }
+            top += height;
+        }
+        None
+    }
+}
+
+/// The rows the messages were drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageLines {
+    area: Rect,
+    /// The first of the drawn lines shown (the one above the messages
+    /// comes first).
+    start: usize,
+}
+
+impl MessageLines {
+    /// The rendered line drawn at `at`, and the column in it.
+    pub fn line_at(&self, at: Position) -> Option<(usize, usize)> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        let line = (self.start + usize::from(at.y - self.area.y)).checked_sub(1)?;
+        Some((line, usize::from(at.x - self.area.x)))
+    }
+}
+
+/// Something in the messages that a click opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Link(String),
+    Image(String),
+}
+
 /// Message lines for one width and one version of the messages.
 pub struct Rendered {
     width: u16,
@@ -55,14 +129,36 @@ pub struct Rendered {
     images: Vec<ImageSlot>,
 }
 
-/// The rows an image is drawn in, among the rendered lines.
+/// The rows an image is drawn in, among the rendered lines; or where its
+/// "[image]" is, when images aren't drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageSlot {
-    /// Its first line.
+    /// Its first line, and its column.
     line: usize,
+    col: usize,
     rows: u16,
     url: String,
     want: Want,
+}
+
+impl Rendered {
+    /// The link or image at column `col` of rendered line `line`.
+    pub fn target_at(&self, line: usize, col: usize) -> Option<Target> {
+        let link = self
+            .links
+            .iter()
+            .find(|l| l.line == line && (l.col..l.col + l.width).contains(&col));
+        if let Some(link) = link {
+            return Some(Target::Link(link.url.clone()));
+        }
+        self.images
+            .iter()
+            .find(|i| {
+                (i.line..i.line + usize::from(i.rows)).contains(&line)
+                    && (i.col..i.col + usize::from(i.want.cols())).contains(&col)
+            })
+            .map(|i| Target::Image(i.url.clone()))
+    }
 }
 
 /// A link in the rendered lines.
@@ -79,6 +175,7 @@ pub struct LineLink {
 }
 
 pub fn draw(frame: &mut Frame, ui: &mut Ui) {
+    ui.areas = Areas::default();
     let [main, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let messages = if main.width < 70 {
@@ -124,6 +221,7 @@ fn pane(title: &str, focused: bool) -> Block<'static> {
 // ---------------------------------------------------------------- chat list
 
 fn draw_chats(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    ui.areas.chats = Some(area);
     let focused = ui.focus == Focus::Chats;
     let block = pane("Chats", focused);
     if ui.chats.is_empty() {
@@ -152,8 +250,15 @@ fn draw_chats(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         Style::new().bg(Color::Indexed(236))
     };
     ui.page_height = usize::from(area.height.saturating_sub(2));
+    let inner = block.inner(area);
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
     let list = List::new(items).block(block).highlight_style(highlight);
     frame.render_stateful_widget(list, area, &mut ui.list);
+    ui.areas.chat_list = Some(ListArea {
+        area: inner,
+        offset: ui.list.offset(),
+        heights,
+    });
 }
 
 fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
@@ -224,6 +329,7 @@ fn chat_item(c: &ChatSummary, width: usize, today: Date) -> ListItem<'static> {
 // ---------------------------------------------------------------- search
 
 fn draw_search(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    ui.areas.search = Some(area);
     let focused = ui.focus == Focus::Search;
     let block = pane("Search", focused);
     let inner = block.inner(area);
@@ -237,6 +343,7 @@ fn draw_search(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         Constraint::Fill(1),
     ])
     .areas(inner);
+    ui.areas.search_input = Some(input);
     let width = usize::from(inner.width);
     // Show the end of a long query, where you're typing.
     let room = width.saturating_sub(3);
@@ -288,11 +395,17 @@ fn draw_search(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     } else {
         Style::new().bg(Color::Indexed(236))
     };
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
     frame.render_stateful_widget(
         List::new(items).highlight_style(highlight),
         list_area,
         &mut search.list,
     );
+    ui.areas.search_list = Some(ListArea {
+        area: list_area,
+        offset: search.list.offset(),
+        heights,
+    });
 }
 
 fn result_item(result: &SearchResult, width: usize, today: Date) -> ListItem<'static> {
@@ -435,6 +548,7 @@ fn split_at_width(s: &str, width: usize) -> (&str, &str) {
 // ---------------------------------------------------------------- messages
 
 fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    ui.areas.messages = Some(area);
     let focused = ui.focus != Focus::Chats;
     let hyperlinks = ui.hyperlinks;
     let title = ui.open_title().unwrap_or("comrade").to_owned();
@@ -448,6 +562,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ])
         .areas(inner);
         draw_compose(frame, compose, ui);
+        ui.areas.compose = Some(compose);
         inner = messages;
     }
     let height = usize::from(inner.height);
@@ -558,6 +673,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ..inner
     };
     frame.render_widget(Paragraph::new(visible), area);
+    ui.areas.message_lines = Some(MessageLines { area, start });
     if hyperlinks {
         // Rendered line n is line n + 1 of what's drawn (the top line
         // comes first), and `start` of those are scrolled off.
@@ -840,6 +956,16 @@ fn render_with_images(
                 let mut col = INDENT;
                 let mut image = false;
                 for run in runs {
+                    if let (None, Some(inline)) = (images, &run.style.image) {
+                        // Not drawn: its "[image]" still opens it.
+                        slots.push(ImageSlot {
+                            line: lines.len(),
+                            col,
+                            rows: 1,
+                            url: inline.url.clone(),
+                            want: Want::Fit { max_cols: 0 },
+                        });
+                    }
                     if let (Some(images), Some(inline)) = (images, &run.style.image) {
                         // Rows of its own, after any text before it.
                         if spans.len() > 1 {
@@ -856,6 +982,7 @@ fn render_with_images(
                         };
                         slots.push(ImageSlot {
                             line: lines.len(),
+                            col: INDENT,
                             rows,
                             url: inline.url.clone(),
                             want,
@@ -1217,6 +1344,7 @@ fn draw_links(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         height,
     };
     frame.render_widget(Clear, popup);
+    ui.areas.links = Some(popup);
     let block = pane("Links, files and images", true);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -1233,11 +1361,17 @@ fn draw_links(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         .iter()
         .map(|item| link_item(item, usize::from(inner.width), today))
         .collect();
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
     frame.render_stateful_widget(
         List::new(items).highlight_style(Style::new().bg(Color::DarkGray)),
         inner,
         &mut links.list,
     );
+    ui.areas.link_list = Some(ListArea {
+        area: inner,
+        offset: links.list.offset(),
+        heights,
+    });
 }
 
 /// " the PR  github.com ……… Robin  14:02"
@@ -1742,6 +1876,7 @@ mod tests {
             slots,
             [ImageSlot {
                 line: look + 1,
+                col: INDENT,
                 rows: 4,
                 url: "https://example.com/a.png".into(),
                 want: Want::Exact(ratatui::layout::Size::new(8, 4)),
@@ -1854,6 +1989,57 @@ mod tests {
         // Wholly above: gone.
         scroll_to(&mut ui, line + 5);
         assert!(draw(&mut ui).iter().all(|r| r.0 == 0));
+    }
+
+    #[test]
+    fn what_the_mouse_is_over() {
+        let list = ListArea {
+            area: Rect::new(2, 1, 20, 6),
+            offset: 1,
+            heights: vec![2, 2, 1, 3, 2],
+        };
+        let at = |y| list.index_at(Position::new(5, y));
+        // Item 0 is scrolled off: 1 is on rows 1-2, 2 on 3, 3 on 4-6.
+        assert_eq!(
+            (1..8).map(at).collect::<Vec<_>>(),
+            [Some(1), Some(1), Some(2), Some(3), Some(3), Some(3), None]
+        );
+        assert_eq!(list.index_at(Position::new(0, 2)), None, "left of it");
+
+        // Without images drawn, "[image]" opens the image.
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let html = r#"<p>See <a href="https://example.com/">this</a> and <img src="https://example.com/a.png"></p>"#;
+        let messages = [message(
+            "1",
+            robin(),
+            comrade_core::timestamp::now_ms(),
+            html,
+        )];
+        let (lines, _, links, images) = render_with_images(&messages, 60, None, None);
+        let rendered = Rendered {
+            width: 60,
+            version: 0,
+            highlight: None,
+            oldest_id: None,
+            lines,
+            starts: Vec::new(),
+            links,
+            layout: 0,
+            images,
+        };
+        let shown = text(&rendered.lines);
+        let line = shown.iter().position(|l| l.contains("[image]")).unwrap();
+        let col = |s: &str| shown[line].find(s).unwrap();
+        assert_eq!(
+            rendered.target_at(line, col("this") + 1),
+            Some(Target::Link("https://example.com/".into()))
+        );
+        assert_eq!(
+            rendered.target_at(line, col("[image]") + 6),
+            Some(Target::Image("https://example.com/a.png".into()))
+        );
+        assert_eq!(rendered.target_at(line, col("and")), None);
+        assert_eq!(rendered.target_at(line + 1, col("this")), None);
     }
 
     fn robin() -> Sender {

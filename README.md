@@ -71,6 +71,13 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    also has the usual Emacs-style editing keys (Ctrl+A, Ctrl+E, Ctrl+W, Ctrl+K,
    Alt+F, Alt+B; Ctrl+U undoes).
 
+   The mouse works too: click a chat to open it, a search result to show it,
+   a link or an image to open it, and the messages or the compose box to
+   move there; the wheel scrolls the messages and goes through the lists.
+   While comrade has the mouse, hold Shift to select text with it (most
+   terminals; Option in iTerm2). `mouse = false` in the config leaves the
+   mouse to the terminal.
+
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
    messages, and `@` before the count means one of them mentions you (or
    everyone). Mentions of you are highlighted in the messages, and the
@@ -92,9 +99,10 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    again closes the search.
 
    Links name their site after them, dimmed, unless their text already does:
-   "the PR (github.com)". In terminals that support OSC 8 hyperlinks, links
-   and shared files can be clicked; foot (Ctrl+Shift+O) and kitty also let
-   you pick one with the keyboard, and herdr and tmux 3.4+ pass them on.
+   "the PR (github.com)". A click opens a link or shared file. They're also
+   sent to the terminal as OSC 8 hyperlinks: foot (Ctrl+Shift+O) and kitty
+   let you pick one with the keyboard, and with `mouse = false` terminals
+   that support them make them clickable (herdr and tmux 3.4+ pass them on).
    Anywhere, `o` lists the links, files and images in the open chat, newest
    first, and Enter opens one: web pages and shared files in your browser.
    Images in messages need your sign-in, so comrade downloads them first and
