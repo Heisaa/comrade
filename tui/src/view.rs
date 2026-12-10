@@ -7,7 +7,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, ApiOptions, ChatMessages, Command, Event, Message, QUICK_REACTIONS, SearchResult,
+    Api, ApiOptions, ChatMessages, Command, Event, Message, Person, QUICK_REACTIONS, SearchResult,
     SyncStatus,
 };
 use comrade_core::html::{self, TargetKind};
@@ -64,6 +64,12 @@ pub struct Ui {
     /// clicked (or picked with the terminal's own link keys).
     pub hyperlinks: bool,
     pub compose: TextArea<'static>,
+    /// What goes with the compose box's text.
+    pub writing: Writing,
+    /// People whose names start with the `@name` you're typing.
+    pub mention: Option<Mentioning>,
+    /// Esc hid the list of people for the `@` here (row, column).
+    mention_hidden: Option<(usize, usize)>,
     /// Messages on their way to Graph.
     pub pending: Vec<Pending>,
     pub push: Option<PushStatus>,
@@ -82,7 +88,7 @@ pub struct Ui {
     /// The message you're picking to react to.
     pub picking: Option<Picking>,
     /// Unsent text in chats other than the open one.
-    drafts: HashMap<String, Vec<String>>,
+    drafts: HashMap<String, Saved>,
     notifier: Option<Arc<DesktopNotifier>>,
     /// Chats with a desktop notification showing.
     notified: HashSet<String>,
@@ -108,6 +114,8 @@ pub struct OpenChat {
     pub jump_to: Option<String>,
     /// Mark this message (a search hit).
     pub highlight: Option<String>,
+    /// Its members but you: who you can mention.
+    pub members: Vec<Person>,
     older_requested: bool,
     mark_read_sent: bool,
 }
@@ -230,6 +238,71 @@ pub struct Pending {
     pub local_id: u64,
     pub chat_id: String,
     pub text: String,
+    /// What went with it, back in the compose box if it fails.
+    pub writing: Writing,
+}
+
+/// What goes with the compose box's text.
+#[derive(Debug, Default)]
+pub struct Writing {
+    /// People picked from the list for `@`; those whose `@Name` is still
+    /// in the text are mentioned.
+    pub mentions: Vec<Person>,
+}
+
+impl Writing {
+    /// The people `text` still mentions, each once.
+    fn mentioned(&self, text: &str) -> Vec<Person> {
+        let mut people: Vec<Person> = Vec::new();
+        for person in &self.mentions {
+            if text.contains(&format!("@{}", person.name))
+                && !people.iter().any(|p| p.user_id == person.user_id)
+            {
+                people.push(person.clone());
+            }
+        }
+        people
+    }
+}
+
+/// The compose box's text and what goes with it, put aside.
+#[derive(Debug, Default)]
+pub struct Saved {
+    lines: Vec<String>,
+    writing: Writing,
+}
+
+impl Saved {
+    fn is_empty(&self) -> bool {
+        self.lines.iter().all(String::is_empty)
+    }
+
+    /// Put a message that failed back, above the text.
+    fn put_back(self, text: &str, failed: Writing) -> Saved {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let Saved {
+            lines: now,
+            writing,
+        } = self;
+        lines.extend(now);
+        let mut mentions = failed.mentions;
+        mentions.extend(writing.mentions);
+        Saved {
+            lines,
+            writing: Writing { mentions },
+        }
+    }
+}
+
+/// The list of people for the `@name` being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mentioning {
+    /// Where the `@` is: row, and column in characters.
+    at: (usize, usize),
+    /// What follows it, up to the cursor.
+    pub query: String,
+    pub people: Vec<Person>,
+    pub selected: usize,
 }
 
 impl OpenChat {
@@ -245,6 +318,7 @@ impl OpenChat {
             wants_older: false,
             jump_to: None,
             highlight: None,
+            members: Vec::new(),
             older_requested: false,
             mark_read_sent: false,
         }
@@ -426,6 +500,25 @@ async fn event_loop(
     }
 }
 
+/// The most people the list for `@` shows.
+pub const MENTION_ROWS: usize = 5;
+
+/// Members with a word of their name starting with `query`, any case.
+fn mention_matches(members: &[Person], query: &str) -> Vec<Person> {
+    let query = query.to_lowercase();
+    members
+        .iter()
+        .filter(|p| {
+            p.name
+                .to_lowercase()
+                .split_whitespace()
+                .any(|word| word.starts_with(&query))
+        })
+        .take(MENTION_ROWS)
+        .cloned()
+        .collect()
+}
+
 /// An empty compose box, or one holding `lines`.
 fn compose_box(lines: Vec<String>) -> TextArea<'static> {
     let mut textarea = if lines.is_empty() {
@@ -453,6 +546,9 @@ impl Ui {
             opening: None,
             hyperlinks: false,
             compose: compose_box(Vec::new()),
+            writing: Writing::default(),
+            mention: None,
+            mention_hidden: None,
             pending: Vec::new(),
             push: None,
             sync: None,
@@ -498,6 +594,7 @@ impl Ui {
                 messages,
                 at_start,
                 loading_older,
+                members,
             }) => {
                 if let Some(open) = self.open.as_mut().filter(|o| o.id == chat_id) {
                     // Ask again at the top only after older messages
@@ -509,6 +606,7 @@ impl Ui {
                     open.messages = messages;
                     open.at_start = at_start;
                     open.loading_older = loading_older;
+                    open.members = members;
                     open.version += 1;
                     let gone = self
                         .picking
@@ -529,7 +627,7 @@ impl Ui {
                 };
                 let pending = self.pending.remove(at);
                 if let Some(error) = error {
-                    self.restore_unsent(&chat_id, &pending.text);
+                    self.restore_unsent(&chat_id, &pending.text, pending.writing);
                     self.error = Some(format!(
                         "Couldn't send: {error}. The message is back in its compose box."
                     ));
@@ -593,6 +691,7 @@ impl Ui {
             Input::Paste(text) if self.focus == Focus::Compose => {
                 self.compose
                     .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+                self.update_mention();
             }
             Input::Paste(text) if self.focus == Focus::Search => {
                 let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -749,6 +848,9 @@ impl Ui {
     pub fn on_key(&mut self, key: KeyEvent, api: &Api) {
         // Any key dismisses the last error.
         self.error = None;
+        if self.focus == Focus::Compose && self.mention_key(key) {
+            return;
+        }
         let context = match self.focus {
             Focus::Compose => Context::Compose,
             Focus::Search => Context::Search,
@@ -758,9 +860,7 @@ impl Ui {
         };
         let Some(action) = self.keys.action(context, &key) else {
             match self.focus {
-                Focus::Compose => {
-                    self.compose.input(key);
-                }
+                Focus::Compose => self.compose_typing(key),
                 Focus::Search => self.search_typing(key, api),
                 // 1 to 6: the quick reactions.
                 Focus::React => {
@@ -795,11 +895,132 @@ impl Ui {
         match action {
             Action::ComposeBack => self.focus = self.left_pane(),
             Action::ComposeToMessages => self.focus = Focus::Messages,
-            Action::Newline => self.compose.insert_newline(),
+            Action::Newline => {
+                self.compose.insert_newline();
+                self.update_mention();
+            }
             Action::Send => self.send(api),
             Action::ScrollUp => self.scroll(Action::PageUp, api),
             Action::ScrollDown => self.scroll(Action::PageDown, api),
             _ => {}
+        }
+    }
+
+    /// A key the compose box takes as it is.
+    fn compose_typing(&mut self, key: KeyEvent) {
+        self.compose.input(key);
+        self.update_mention();
+    }
+
+    /// The list of people for `@` takes ↑↓ to choose, Tab or Enter to
+    /// write the name, and Esc to go away.
+    fn mention_key(&mut self, key: KeyEvent) -> bool {
+        let Some(mention) = &mut self.mention else {
+            return false;
+        };
+        if !key.modifiers.is_empty() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up => mention.selected = mention.selected.saturating_sub(1),
+            KeyCode::Down => {
+                mention.selected = (mention.selected + 1).min(mention.people.len() - 1)
+            }
+            KeyCode::Tab | KeyCode::Enter => self.insert_mention(),
+            KeyCode::Esc => {
+                self.mention_hidden = Some(mention.at);
+                self.mention = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The `@name` before the cursor: where its `@` is, and what follows.
+    /// The `@` starts a word (so an email address isn't one), and the
+    /// name so far is one word.
+    fn mention_query(&self) -> Option<((usize, usize), String)> {
+        let ratatui_textarea::DataCursor(row, col) = self.compose.cursor();
+        let line: Vec<char> = self.compose.lines().get(row)?.chars().collect();
+        let before = &line[..col.min(line.len())];
+        let at = before.iter().rposition(|c| *c == '@')?;
+        if at > 0 && !matches!(before[at - 1], ' ' | '\t' | '(' | '[' | '"' | '\'') {
+            return None;
+        }
+        let query: String = before[at + 1..].iter().collect();
+        if !query
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '\'' | '.'))
+        {
+            return None;
+        }
+        Some(((row, at), query))
+    }
+
+    /// Show the members whose names match the `@name` being typed.
+    fn update_mention(&mut self) {
+        let Some((at, query)) = self.mention_query() else {
+            self.mention = None;
+            self.mention_hidden = None;
+            return;
+        };
+        if self.mention_hidden == Some(at) {
+            self.mention = None;
+            return;
+        }
+        self.mention_hidden = None;
+        let members = self.open.as_ref().map_or(&[][..], |o| &o.members);
+        let people = mention_matches(members, &query);
+        if people.is_empty() {
+            self.mention = None;
+            return;
+        }
+        let selected = match &self.mention {
+            Some(m) if m.at == at && m.query == query => m.selected.min(people.len() - 1),
+            _ => 0,
+        };
+        self.mention = Some(Mentioning {
+            at,
+            query,
+            people,
+            selected,
+        });
+    }
+
+    /// Write `@Full Name ` in place of the `@name` typed.
+    fn insert_mention(&mut self) {
+        let Some(mention) = self.mention.take() else {
+            return;
+        };
+        let Some(person) = mention.people.get(mention.selected).cloned() else {
+            return;
+        };
+        for _ in 0..=mention.query.chars().count() {
+            self.compose.delete_char();
+        }
+        self.compose.insert_str(format!("@{} ", person.name));
+        if !self
+            .writing
+            .mentions
+            .iter()
+            .any(|p| p.user_id == person.user_id)
+        {
+            self.writing.mentions.push(person);
+        }
+    }
+
+    /// Take what's in the compose box, leaving it empty.
+    fn take_compose(&mut self) -> Saved {
+        let lines = if self.compose.is_empty() {
+            Vec::new()
+        } else {
+            self.compose.lines().to_vec()
+        };
+        self.compose = compose_box(Vec::new());
+        self.mention = None;
+        Saved {
+            lines,
+            writing: std::mem::take(&mut self.writing),
         }
     }
 
@@ -1056,13 +1277,16 @@ impl Ui {
         if switching {
             self.picking = None;
             // Keep what you were writing in the chat you leave.
-            if let Some(old) = &self.open
-                && !self.compose.is_empty()
-            {
-                self.drafts
-                    .insert(old.id.clone(), self.compose.lines().to_vec());
+            if let Some(old) = self.open.as_ref().map(|o| o.id.clone()) {
+                let saved = self.take_compose();
+                if !saved.is_empty() {
+                    self.drafts.insert(old, saved);
+                }
             }
-            self.compose = compose_box(self.drafts.remove(&id).unwrap_or_default());
+            let Saved { lines, writing } = self.drafts.remove(&id).unwrap_or_default();
+            self.compose = compose_box(lines);
+            self.writing = writing;
+            self.mention = None;
         }
         if !switching
             && message.is_none()
@@ -1172,39 +1396,44 @@ impl Ui {
     fn send(&mut self, api: &Api) {
         let Some(open) = &mut self.open else { return };
         let text = self.compose.lines().join("\n");
-        let text = text.trim_end().trim_start_matches('\n');
+        let text = text.trim_end().trim_start_matches('\n').to_owned();
         if text.trim().is_empty() {
             return;
         }
         self.last_local_id += 1;
-        self.pending.push(Pending {
-            local_id: self.last_local_id,
-            chat_id: open.id.clone(),
-            text: text.to_owned(),
-        });
+        let local_id = self.last_local_id;
+        let chat_id = open.id.clone();
+        let mut writing = std::mem::take(&mut self.writing);
+        writing.mentions = writing.mentioned(&text);
         api.send(Command::Send {
-            chat_id: open.id.clone(),
-            text: text.to_owned(),
-            local_id: self.last_local_id,
+            chat_id: chat_id.clone(),
+            text: text.clone(),
+            local_id,
             quote: None,
+            mentions: writing.mentions.clone(),
+        });
+        self.pending.push(Pending {
+            local_id,
+            chat_id,
+            text,
+            writing,
         });
         self.compose = compose_box(Vec::new());
+        self.mention = None;
         open.scroll = 0;
     }
 
     /// Put a message that failed to send back where it was written, above
     /// anything written since.
-    fn restore_unsent(&mut self, chat_id: &str, text: &str) {
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    fn restore_unsent(&mut self, chat_id: &str, text: &str, failed: Writing) {
         if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
-            if !self.compose.is_empty() {
-                lines.extend(self.compose.lines().iter().cloned());
-            }
+            let Saved { lines, writing } = self.take_compose().put_back(text, failed);
             self.compose = compose_box(lines);
+            self.writing = writing;
         } else {
-            let draft = self.drafts.entry(chat_id.to_owned()).or_default();
-            lines.append(draft);
-            *draft = lines;
+            let draft = self.drafts.remove(chat_id).unwrap_or_default();
+            self.drafts
+                .insert(chat_id.to_owned(), draft.put_back(text, failed));
         }
     }
 
@@ -1386,7 +1615,7 @@ mod tests {
         assert_eq!(ui.compose.lines(), ["half a thought"]);
 
         // A failure in a chat you've left goes into its draft.
-        ui.restore_unsent("b", "again");
+        ui.restore_unsent("b", "again", Writing::default());
         open(&mut ui, &api, 1);
         assert_eq!(
             ui.compose.lines(),
@@ -1905,5 +2134,114 @@ mod tests {
             &api,
         );
         assert!(ui.quit);
+    }
+
+    /// The whole screen as text, a row per line.
+    fn screen_of(
+        terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+        ui: &mut Ui,
+    ) -> String {
+        terminal.draw(|f| draw::draw(f, ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn terminal() -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        let _ = crate::LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap()
+    }
+
+    fn person(id: &str, name: &str) -> Person {
+        Person {
+            user_id: id.into(),
+            name: name.into(),
+            email: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mentions_from_the_members() {
+        let (api, mut sent) = Api::detached();
+        let mut terminal = terminal();
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        let (robin, megan, kim) = (
+            person("u1", "Robin Kline"),
+            person("u2", "Megan Bowen"),
+            person("u3", "Kim Robinson"),
+        );
+        ui.on_event(
+            Event::Messages(ChatMessages {
+                chat_id: "a".into(),
+                messages: Vec::new(),
+                at_start: true,
+                loading_older: false,
+                members: vec![robin.clone(), megan.clone(), kim.clone()],
+            }),
+            &api,
+        );
+        while sent.try_recv().is_ok() {}
+        let typed = |ui: &mut Ui, text: &str| {
+            for c in text.chars() {
+                ui.on_key(KeyEvent::from(KeyCode::Char(c)), &api);
+            }
+        };
+        let names = |ui: &Ui| -> Vec<String> {
+            ui.mention
+                .as_ref()
+                .map(|m| m.people.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default()
+        };
+
+        // Any word of the name.
+        typed(&mut ui, "hi @rob");
+        assert_eq!(names(&ui), ["Robin Kline", "Kim Robinson"]);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(shown.contains(" @Robin Kline"), "{shown}");
+        assert!(shown.contains("Tab mentions"), "{shown}");
+        ui.on_key(KeyEvent::from(KeyCode::Down), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Tab), &api);
+        assert_eq!(ui.compose.lines(), ["hi @Kim Robinson "]);
+        assert!(ui.mention.is_none());
+        assert_eq!(ui.focus, Focus::Compose, "Tab wrote the name");
+
+        // An email address isn't a mention.
+        typed(&mut ui, "and bob@meg");
+        assert!(ui.mention.is_none());
+        // Esc hides the list for this @, and stays in the box.
+        typed(&mut ui, " @me");
+        assert_eq!(names(&ui), ["Megan Bowen"]);
+        ui.on_key(KeyEvent::from(KeyCode::Esc), &api);
+        assert_eq!((ui.mention.is_none(), ui.focus), (true, Focus::Compose));
+        typed(&mut ui, "g");
+        assert!(ui.mention.is_none());
+        for _ in 0..4 {
+            ui.on_key(KeyEvent::from(KeyCode::Backspace), &api);
+        }
+        // Enter writes the name, and doesn't send.
+        typed(&mut ui, "@M");
+        assert_eq!(names(&ui), ["Megan Bowen"]);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert_eq!(
+            ui.compose.lines(),
+            ["hi @Kim Robinson and bob@meg @Megan Bowen "]
+        );
+        assert!(sent.try_recv().is_err());
+
+        // Only those still named are mentioned.
+        ui.compose = compose_box(vec!["hi Kim and @Megan Bowen".into()]);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        let Command::Send { mentions, .. } = sent.try_recv().unwrap() else {
+            panic!("not sent");
+        };
+        assert_eq!(mentions, [megan]);
     }
 }

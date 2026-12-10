@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use comrade_core::api::{ChatMessages, Message, Reactions};
+use comrade_core::api::{ChatMessages, Message, Person, Reactions};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::open::web_url;
@@ -116,6 +116,8 @@ pub struct Messages {
     pub at_start: bool,
     /// Older messages are on their way.
     pub loading_older: bool,
+    /// The chat's members but you: who you can mention.
+    pub members: Vec<Person>,
 }
 
 /// A message's content, top to bottom.
@@ -241,6 +243,7 @@ impl MessageCache {
             items,
             at_start: m.at_start,
             loading_older: m.loading_older,
+            members: m.members.clone(),
         }
     }
 }
@@ -487,6 +490,62 @@ fn short(name: &str) -> String {
     name.chars().take(3).collect()
 }
 
+// ---------------------------------------------------------------- mentions
+
+/// The most people the mention list shows.
+pub const MENTION_ROWS: usize = 8;
+
+/// The `@name` being typed just before `cursor` (a byte offset into
+/// `text`): where its `@` is, and the letters typed after it. The `@` must
+/// start a word, so an email address isn't one.
+pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let at = before.rfind('@')?;
+    let typed = &before[at + 1..];
+    let in_name = |c: char| c.is_alphanumeric() || c == '-' || c == '\'';
+    let starts_word = before[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || "([{\"".contains(c));
+    (starts_word && typed.chars().all(in_name)).then_some((at, typed))
+}
+
+/// The members with a word of their name starting with `typed`, ignoring
+/// case: [`MENTION_ROWS`] at most.
+pub fn mention_matches(members: &[Person], typed: &str) -> Vec<Person> {
+    let typed = typed.to_lowercase();
+    members
+        .iter()
+        .filter(|person| {
+            person
+                .name
+                .split_whitespace()
+                .any(|word| word.to_lowercase().starts_with(&typed))
+        })
+        .take(MENTION_ROWS)
+        .cloned()
+        .collect()
+}
+
+/// What a mention of `person` is written as.
+pub fn mention_text(person: &Person) -> String {
+    format!("@{} ", person.name)
+}
+
+/// Of the people picked from the mention list while writing, those whose
+/// `@Name` is still in `text`, each once.
+pub fn mentioned(text: &str, picked: &[Person]) -> Vec<Person> {
+    let mut people: Vec<Person> = Vec::new();
+    for person in picked {
+        if text.contains(&format!("@{}", person.name))
+            && !people.iter().any(|p| p.user_id == person.user_id)
+        {
+            people.push(person.clone());
+        }
+    }
+    people
+}
+
 #[cfg(test)]
 mod tests {
     use comrade_core::store::{AttachmentRow, MessageRow};
@@ -530,6 +589,14 @@ mod tests {
         }
     }
 
+    fn person(user_id: &str, name: &str) -> Person {
+        Person {
+            user_id: user_id.into(),
+            name: name.into(),
+            email: None,
+        }
+    }
+
     fn items(messages: &[Message]) -> Vec<MessageItem> {
         MessageCache::default()
             .messages(&ChatMessages {
@@ -537,6 +604,7 @@ mod tests {
                 messages: messages.to_vec(),
                 at_start: true,
                 loading_older: false,
+                members: Vec::new(),
             })
             .items
     }
@@ -713,6 +781,7 @@ mod tests {
             messages: vec![message("1", robin(), now, "<p>one</p>")],
             at_start: true,
             loading_older: false,
+            members: vec![person("u1", "Robin Kline")],
         };
         let first = cache.messages(&list).items[0].blocks.clone();
         let again = cache.messages(&list).items[0].blocks.clone();
@@ -721,6 +790,58 @@ mod tests {
         list.messages[0].row.modified_at += 1;
         let edited = cache.messages(&list).items[0].blocks.clone();
         assert!(matches!(&edited[0], Block::Text(pieces) if pieces[0].text == "edited"));
+        assert_eq!(cache.messages(&list).members, list.members);
+    }
+
+    #[test]
+    fn finds_the_name_being_typed() {
+        assert_eq!(mention_at("@", 1), Some((0, "")));
+        assert_eq!(mention_at("hi @rob", 7), Some((3, "rob")));
+        assert_eq!(mention_at("hi @rob", 5), Some((3, "r")), "up to the cursor");
+        assert_eq!(mention_at("(@O'Br", 6), Some((1, "O'Br")));
+        assert_eq!(mention_at("hi @rob kl", 10), None, "a space ends it");
+        assert_eq!(mention_at("mail sam@contoso", 16), None, "not an address");
+        assert_eq!(mention_at("@rob, ", 6), None);
+        assert_eq!(mention_at("no at", 5), None);
+        assert_eq!(mention_at("@åsa", "@åsa".len()), Some((0, "åsa")));
+        assert_eq!(mention_at("@åsa", 2), None, "not on a character boundary");
+    }
+
+    #[test]
+    fn matches_any_word_of_a_name() {
+        let members = [
+            person("u1", "Robin Kline"),
+            person("u2", "Megan Bowen"),
+            person("u3", "Alex Wilber"),
+        ];
+        let names = |typed| -> Vec<String> {
+            mention_matches(&members, typed)
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        assert_eq!(names("ro"), ["Robin Kline"]);
+        assert_eq!(names("WIL"), ["Alex Wilber"]);
+        assert_eq!(names("b"), ["Megan Bowen"]);
+        assert_eq!(names(""), ["Robin Kline", "Megan Bowen", "Alex Wilber"]);
+        assert!(names("x").is_empty());
+        let many: Vec<Person> = (0..20)
+            .map(|n| person(&n.to_string(), &format!("Person {n}")))
+            .collect();
+        assert_eq!(mention_matches(&many, "pe").len(), MENTION_ROWS);
+    }
+
+    #[test]
+    fn sends_only_the_mentions_still_written() {
+        let robin = person("u1", "Robin Kline");
+        let megan = person("u2", "Megan Bowen");
+        let picked = [robin.clone(), megan.clone(), robin.clone()];
+        let text = format!("{}and {}hi", mention_text(&robin), mention_text(&megan));
+        assert_eq!(text, "@Robin Kline and @Megan Bowen hi");
+        assert_eq!(mentioned(&text, &picked), [robin.clone(), megan]);
+        assert_eq!(mentioned("@Robin Kline only", &picked), [robin]);
+        assert!(mentioned("@Robin K", &picked).is_empty(), "cut short");
+        assert!(mentioned("Robin Kline", &picked).is_empty(), "no @");
     }
 
     #[test]

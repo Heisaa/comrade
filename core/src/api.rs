@@ -82,6 +82,8 @@ pub enum Command {
         /// The id of a message in the chat to quote above the text: a
         /// reply, as Teams' "Reply" sends.
         quote: Option<String>,
+        /// People the text mentions, each written `@` and their name.
+        mentions: Vec<Person>,
     },
 }
 
@@ -124,6 +126,16 @@ pub enum Event {
     Error(String),
 }
 
+/// Someone in your organization: a chat's member, someone to mention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    /// Their Entra user ID.
+    pub user_id: String,
+    /// Their display name. A mention of them is written `@` and this.
+    pub name: String,
+    pub email: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hit: store::SearchHit,
@@ -151,6 +163,8 @@ pub struct ChatMessages {
     pub at_start: bool,
     /// Older messages are on their way.
     pub loading_older: bool,
+    /// The chat's members but you, by name: who you can mention.
+    pub members: Vec<Person>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +421,7 @@ struct Outgoing {
     chat_id: String,
     text: String,
     quote: Option<String>,
+    mentions: Vec<Person>,
 }
 
 /// Results of background work.
@@ -566,12 +581,14 @@ impl Core {
                 text,
                 local_id,
                 quote,
+                mentions,
             } => {
                 self.outbox.push_back(Outgoing {
                     local_id,
                     chat_id,
                     text,
                     quote,
+                    mentions,
                 });
                 self.send_next();
             }
@@ -890,6 +907,7 @@ impl Core {
             chat_id,
             text,
             quote,
+            mentions,
         }) = self.outbox.pop_front()
         else {
             return;
@@ -897,8 +915,9 @@ impl Core {
         self.sending = true;
         let (graph, store, _, done) = self.task_parts();
         tokio::spawn(async move {
+            let message = sync::new_message(&text, &mentions);
             let result =
-                sync::send_message(&graph, &store, &chat_id, &text, quote.as_deref()).await;
+                sync::send_message(&graph, &store, &chat_id, &message, quote.as_deref()).await;
             let _ = done.send(Done::Sent {
                 local_id,
                 chat_id,
@@ -978,14 +997,26 @@ impl Core {
                     Some(from) => store::messages_from(c, &chat_id, from)?,
                     None => store::messages_before(c, &chat_id, None, PAGE)?,
                 };
-                Ok(rows
+                let members = store::members(c, &chat_id)?
+                    .into_iter()
+                    .filter(|m| m.user_id != me)
+                    .filter_map(|m| {
+                        Some(Person {
+                            name: m.display_name.filter(|n| !n.trim().is_empty())?,
+                            user_id: m.user_id,
+                            email: m.email,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let messages = rows
                     .into_iter()
                     .map(|row| to_message(c, row, &me))
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                Ok((messages, members))
             })
             .await;
-        let messages = match result {
-            Ok(messages) => messages,
+        let (messages, members) = match result {
+            Ok(found) => found,
             Err(e) => {
                 tracing::error!("reading messages failed: {e}");
                 return;
@@ -1000,6 +1031,7 @@ impl Core {
             messages,
             at_start: open.at_start,
             loading_older: open.loading_older,
+            members,
         });
         self.emit(event);
     }
@@ -2258,6 +2290,7 @@ mod tests {
                 text: text.into(),
                 local_id,
                 quote,
+                mentions: Vec::new(),
             });
         }
         let mut sent = Vec::new();

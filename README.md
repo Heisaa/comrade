@@ -7,7 +7,8 @@ Graph API, in the terminal and in a desktop window (GPUI). See
 Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
 mark unread, key bindings, links and an Arch package (M4). The desktop
-window (M5) is in progress: see [Desktop window](#desktop-window).
+window (M5) is in progress: see [Desktop window](#desktop-window). Both
+write @mentions.
 
 ## Try it
 
@@ -101,6 +102,11 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    yours away, shown in the accent colour), and Esc cancels. Your reaction
    shows at once, and goes again with an error if Teams refuses it.
 
+   To mention someone, type `@` and the start of their name: the chat's
+   members who match are listed above the compose box. ↑↓ choose, and Tab or
+   Enter writes their name. Only names written this way, and still whole
+   when you send, mention anyone.
+
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
    prefix, and results come newest first. ↑↓ choose a result, Enter shows it
@@ -139,9 +145,10 @@ The refresh token is kept in the Secret Service keyring, or in
 The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
-copying text, the compose box, replying to a message with a quote, marking
-chats read and unread, key bindings, desktop notifications and the status line
-work; search and the list of links and images don't yet.
+copying text, the compose box, replying to a message with a quote,
+mentions, marking chats read and unread, key bindings, desktop
+notifications and the status line work; search and the list of links and
+images don't yet.
 
 | Key | Does |
 | --- | --- |
@@ -162,6 +169,11 @@ quoted above the compose box until you send, and × or Esc drops it. A reply
 shows what it quotes above its text, as in Teams; click the quote to go to the
 message, if it's loaded. The terminal shows quotes too, on a line above the
 reply, but can't reply with one yet.
+
+Type `@` and the start of a name to mention someone: the chat's members who
+match are listed above the compose box. ↑↓ choose, and Enter, Tab or a
+click writes their name. Only names written this way, and still whole when
+you send, mention anyone.
 
 Reactions sit under their message, each emoji with how many used it; point
 at one to see who. Yours are on a light wash of the accent colour, and

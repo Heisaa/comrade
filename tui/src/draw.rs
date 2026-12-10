@@ -646,11 +646,18 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
     if ui.open.is_some() {
-        let [messages, compose] = Layout::vertical([
+        let extras = compose_extras(ui, usize::from(inner.width));
+        let compose_height = compose_height(ui, inner.width);
+        let extras_height = u16::try_from(extras.len())
+            .unwrap_or(u16::MAX)
+            .min(inner.height.saturating_sub(compose_height + 2));
+        let [messages, above, compose] = Layout::vertical([
             Constraint::Fill(1),
-            Constraint::Length(compose_height(ui, inner.width)),
+            Constraint::Length(extras_height),
+            Constraint::Length(compose_height),
         ])
         .areas(inner);
+        frame.render_widget(Paragraph::new(extras), above);
         draw_compose(frame, compose, ui);
         ui.areas.compose = Some(compose);
         inner = messages;
@@ -928,6 +935,40 @@ fn compose_height(ui: &Ui, width: u16) -> u16 {
         .map(|line| line.width().div_ceil(width).max(1))
         .sum();
     u16::try_from(rows.clamp(1, 6)).unwrap_or(6) + 1
+}
+
+/// Above the compose box: the people for the `@name` being typed.
+fn compose_extras(ui: &Ui, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if ui.focus == Focus::Compose
+        && let Some(mention) = &ui.mention
+    {
+        for (i, person) in mention.people.iter().enumerate() {
+            let chosen = i == mention.selected;
+            let name = format!(" @{}", person.name);
+            let mut spans = vec![Span::styled(name.clone(), Style::new().bold())];
+            let mut used = name.width();
+            if let Some(email) = &person.email {
+                let email = format!("  {}", fit(email, width.saturating_sub(used + 2)));
+                used += email.width();
+                spans.push(Span::styled(email, Style::new().dim()));
+            }
+            if chosen {
+                let hint = "  Tab mentions ";
+                if used + hint.width() <= width {
+                    spans.push(Span::raw(" ".repeat(width - used - hint.width())));
+                    spans.push(Span::styled(hint, Style::new().dim()));
+                }
+            }
+            let style = if chosen {
+                Style::new().bg(Color::DarkGray)
+            } else {
+                Style::new()
+            };
+            lines.push(Line::from(spans).style(style));
+        }
+    }
+    lines
 }
 
 fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
@@ -2407,6 +2448,7 @@ mod tests {
             local_id: 1,
             chat_id: "a".into(),
             text: "Running late".into(),
+            writing: Default::default(),
         });
 
         let screen = screen(&mut ui, 110, 30);

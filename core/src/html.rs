@@ -150,6 +150,50 @@ pub fn text_to_html(text: &str) -> String {
         .replace('\n', "<br>")
 }
 
+/// The HTML for what you wrote, as [`text_to_html`] makes it, with each
+/// `@Name` for one of `names` as a mention: `<at id="0">Name</at>`, without
+/// the `@`, as Teams shows them. The longest name wins where several fit;
+/// an `@` inside a word (an address) is left alone. Also returns, for each
+/// `<at>` in order (its `id`), the index in `names` of who it mentions.
+pub fn text_with_mentions(text: &str, names: &[&str]) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut found = Vec::new();
+    let (mut plain_from, mut from) = (0, 0);
+    while let Some(rel) = text[from..].find('@') {
+        let at = from + rel;
+        from = at + 1;
+        if text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let after = &text[at + 1..];
+        let best = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                !name.is_empty()
+                    && after.starts_with(*name)
+                    && !after[name.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric)
+            })
+            .max_by_key(|(_, name)| name.len());
+        if let Some((who, name)) = best {
+            out.push_str(&text_to_html(&text[plain_from..at]));
+            let _ = write!(out, "<at id=\"{}\">{}</at>", found.len(), escape(name));
+            found.push(who);
+            from = at + 1 + name.len();
+            plain_from = from;
+        }
+    }
+    out.push_str(&text_to_html(&text[plain_from..]));
+    (out, found)
+}
+
 fn run_style(tags: &[RichAnnotation]) -> RunStyle {
     let mut style = RunStyle::default();
     for tag in tags {
@@ -606,6 +650,28 @@ mod tests {
             .iter()
             .map(|l| l.iter().map(|r| r.text.as_str()).collect())
             .collect()
+    }
+
+    #[test]
+    fn mentions_in_what_you_write() {
+        let names = ["Robin", "Robin Kline", "Megan Bowen"];
+        let (html, who) = text_with_mentions(
+            "@Robin Kline and @Megan Bowen: <ok>\n@Robin, mail robin@Robin Kline.com @Nobody @Robinson",
+            &names,
+        );
+        assert_eq!(
+            html,
+            "<at id=\"0\">Robin Kline</at> and <at id=\"1\">Megan Bowen</at>: &lt;ok&gt;<br>\
+             <at id=\"2\">Robin</at>, mail robin@Robin Kline.com @Nobody @Robinson"
+        );
+        assert_eq!(who, [1, 2, 0]);
+        assert_eq!(
+            text_with_mentions("a & b", &[]),
+            ("a &amp; b".into(), vec![])
+        );
+        // Names are escaped too.
+        let (html, _) = text_with_mentions("@A<b>", &["A<b>"]);
+        assert_eq!(html, "<at id=\"0\">A&lt;b&gt;</at>");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::Urls;
-use super::models::{Chat, ChatMessage, ConversationMember, ErrorBody, Me, Page};
+use super::models::{Chat, ChatMessage, ConversationMember, ErrorBody, Me, NewMessage, Page};
 use crate::auth::{Auth, snippet};
 use crate::{Error, Result, random};
 
@@ -93,42 +93,25 @@ impl Graph {
         self.get_all(&url, max_pages).await
     }
 
-    /// Post a message to a chat. `html` must already be safe HTML.
-    /// Send an HTML message; with `quote`, as a reply that quotes that
-    /// message above it, as Teams' "Reply" does.
+    /// Send a message; with `quote`, as a reply that quotes that message
+    /// above it, as Teams' "Reply" does. Its HTML must already be safe.
     pub async fn send_message(
         &self,
         chat_id: &str,
-        html: &str,
+        message: &NewMessage,
         quote: Option<&str>,
     ) -> Result<ChatMessage> {
-        #[derive(Serialize)]
-        struct Message<'a> {
-            body: Content<'a>,
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Content<'a> {
-            content_type: &'a str,
-            content: &'a str,
-        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Reply<'a> {
             message_ids: [&'a str; 1],
-            reply_message: Message<'a>,
+            reply_message: &'a NewMessage,
         }
-        let message = Message {
-            body: Content {
-                content_type: "html",
-                content: html,
-            },
-        };
         let (url, response) = match quote {
             None => {
                 let url = self.urls.send_message(chat_id);
                 let response = self
-                    .send(Method::POST, &url, Some(&message), Retry::OnlyIfRefused)
+                    .send(Method::POST, &url, Some(message), Retry::OnlyIfRefused)
                     .await;
                 (url, response)
             }
@@ -437,8 +420,15 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let graph = graph_for(&server, &dir).await;
+        let message = NewMessage {
+            body: super::super::models::NewBody {
+                content_type: "html",
+                content: "<p>hi</p>".into(),
+            },
+            mentions: Vec::new(),
+        };
         let err = graph
-            .send_message("19:a@thread.v2", "<p>hi</p>", None)
+            .send_message("19:a@thread.v2", &message, None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Graph { status: 504, .. }), "{err:?}");

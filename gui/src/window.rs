@@ -9,17 +9,17 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, Command, Event, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
+    Api, Command, Event, Person, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
 };
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use comrade_core::store::Importance;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, Font,
-    FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, ListAlignment, MouseButton,
-    ObjectFit, ScrollStrategy, SharedString, StrikethroughStyle, StyleRefinement, StyledImage,
-    StyledText, Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div,
-    font, img, prelude::*, px, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
+    Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke,
+    ListAlignment, MouseButton, ObjectFit, ScrollStrategy, SharedString, StrikethroughStyle,
+    StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun, UnderlineStyle,
+    UniformListScrollHandle, Window, div, font, img, prelude::*, px, relative, uniform_list,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -30,7 +30,10 @@ use gpui_component::tooltip::Tooltip;
 use crate::backend::{self, Source, Update};
 use crate::images::{self, Images, Look};
 use crate::keys::{Action, Keymap};
-use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Quote, Rgb, clock, colors};
+use crate::model::{
+    Block, ChatItem, MessageItem, Messages, Piece, Quote, Rgb, clock, colors, mention_at,
+    mention_matches, mention_text, mentioned,
+};
 use crate::text::MessageText;
 
 /// How tall a message counts as until it has been on screen, for the
@@ -140,6 +143,8 @@ struct OpenChat {
     /// You marked it unread: it stays so while you look at it, until you
     /// open it again or write in it.
     held_unread: bool,
+    /// Its members but you: who you can mention.
+    members: Vec<Person>,
 }
 
 impl OpenChat {
@@ -152,6 +157,7 @@ impl OpenChat {
             older_requested: false,
             mark_read_sent: false,
             held_unread: false,
+            members: Vec::new(),
         }
     }
 }
@@ -163,6 +169,16 @@ struct Pending {
     text: String,
     /// The message it replies to.
     quote: Option<Quote>,
+    mentions: Vec<Person>,
+}
+
+/// The chat's members over the compose box, while you type `@` and a name.
+struct MentionList {
+    /// Where the `@` is in the box.
+    at: usize,
+    people: Vec<Person>,
+    /// The one Enter or Tab picks.
+    selected: usize,
 }
 
 pub struct Comrade {
@@ -189,6 +205,10 @@ pub struct Comrade {
     /// The message you're replying to in each chat, quoted above the
     /// compose box.
     replies: HashMap<String, Quote>,
+    /// The people picked from the mention list for what you're writing,
+    /// in each chat.
+    picked: HashMap<String, Vec<Person>>,
+    mention_list: Option<MentionList>,
     /// The message a click on a quote scrolled to, lit up for a moment.
     flash: Option<String>,
     pending: Vec<Pending>,
@@ -229,8 +249,17 @@ impl Comrade {
                 .submit_on_enter(true)
         });
         let images = cx.new(|_| Images::default());
+        let view = cx.weak_entity();
         let subscriptions = vec![
             cx.subscribe_in(&compose, window, Self::on_compose),
+            // Before the boxes have them: the mention list's keys.
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.intercept(&event.keystroke, window, cx) {
+                        cx.stop_propagation();
+                    }
+                });
+            }),
             // An image arrived: draw it.
             cx.observe(&images, |_, _, cx| cx.notify()),
             // The scroller notifies when it scrolls.
@@ -266,6 +295,8 @@ impl Comrade {
             images,
             drafts: HashMap::new(),
             replies: HashMap::new(),
+            picked: HashMap::new(),
+            mention_list: None,
             flash: None,
             pending: Vec::new(),
             last_local_id: 0,
@@ -358,6 +389,10 @@ impl Comrade {
                     if let Some(quote) = pending.quote {
                         self.replies.entry(chat_id.clone()).or_insert(quote);
                     }
+                    self.picked
+                        .entry(chat_id)
+                        .or_default()
+                        .extend(pending.mentions);
                     self.error = Some(format!(
                         "Couldn't send: {error}. The message is back in its compose box."
                     ));
@@ -422,6 +457,7 @@ impl Comrade {
         open.messages = Arc::new(messages.items);
         open.at_start = messages.at_start;
         open.loading_older = messages.loading_older;
+        open.members = messages.members;
         self.scroller.update(cx, |scroller, cx| {
             if first {
                 scroller.reset(total, cx);
@@ -461,8 +497,16 @@ impl Comrade {
             // Shift+Enter is a new line.
             InputEvent::PressEnter { shift: false, .. } => self.send(window, cx),
             InputEvent::Focus => self.mark_read_if_looking(cx),
-            // Writing in a chat you marked unread reads it.
-            InputEvent::Change => self.stop_holding_unread(cx),
+            InputEvent::Blur => {
+                if self.mention_list.take().is_some() {
+                    cx.notify();
+                }
+            }
+            InputEvent::Change => {
+                // Writing in a chat you marked unread reads it.
+                self.stop_holding_unread(cx);
+                self.update_mention_list(cx);
+            }
             _ => {}
         }
     }
@@ -480,6 +524,7 @@ impl Comrade {
     /// Show a chat, with what you were writing in it.
     fn open_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.as_ref().is_none_or(|o| o.id != id) {
+            self.mention_list = None;
             // Keep what you were writing in the chat you leave.
             let text = self.compose.read(cx).value().to_string();
             if let Some(old) = &self.open
@@ -580,19 +625,23 @@ impl Comrade {
         self.last_local_id += 1;
         let chat_id = open.id.clone();
         let quote = self.replies.remove(&chat_id);
+        let mentions = mentioned(text, &self.picked.remove(&chat_id).unwrap_or_default());
         self.command(Command::Send {
             chat_id: chat_id.clone(),
             text: text.to_owned(),
             local_id: self.last_local_id,
             quote: quote.as_ref().and_then(|q| q.message_id.clone()),
+            mentions: mentions.clone(),
         });
         self.pending.push(Pending {
             local_id: self.last_local_id,
             chat_id,
             text: text.to_owned(),
             quote,
+            mentions,
         });
         self.error = None;
+        self.mention_list = None;
         self.compose
             .update(cx, |compose, cx| compose.set_value("", window, cx));
         self.scroller
@@ -731,6 +780,88 @@ impl Comrade {
             0 => "comrade".to_owned(),
             n => format!("({n}) comrade"),
         }
+    }
+}
+
+// ---------------------------------------------------------------- mentions
+
+impl Comrade {
+    /// Keys taken before the compose box has them: the mention list's.
+    /// Whether this one was.
+    fn intercept(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if key.modifiers.modified() || !self.compose.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let Some(list) = &mut self.mention_list else {
+            return false;
+        };
+        let count = list.people.len().max(1);
+        match key.key.as_str() {
+            "up" => list.selected = (list.selected + count - 1) % count,
+            "down" => list.selected = (list.selected + 1) % count,
+            "enter" | "tab" => {
+                let ix = list.selected;
+                self.pick_mention(ix, window, cx);
+            }
+            "escape" => self.mention_list = None,
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Show the members whose name you're typing after `@`, or stop.
+    fn update_mention_list(&mut self, cx: &mut Context<Self>) {
+        let compose = self.compose.read(cx);
+        let (text, cursor) = (compose.value(), compose.cursor());
+        let members = self.open.as_ref().map_or(&[][..], |o| o.members.as_slice());
+        let list = mention_at(&text, cursor).and_then(|(at, typed)| {
+            let people = mention_matches(members, typed);
+            // Whoever was picked out stays so as you type on.
+            let selected = self
+                .mention_list
+                .as_ref()
+                .filter(|old| old.at == at)
+                .and_then(|old| old.people.get(old.selected))
+                .and_then(|was| people.iter().position(|p| p.user_id == was.user_id))
+                .unwrap_or(0);
+            (!people.is_empty()).then_some(MentionList {
+                at,
+                people,
+                selected,
+            })
+        });
+        if list.is_some() || self.mention_list.is_some() {
+            self.mention_list = list;
+            cx.notify();
+        }
+    }
+
+    /// Write the `ix`th person in the mention list in place of the `@` and
+    /// what you typed after it.
+    fn pick_mention(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.mention_list.take() else {
+            return;
+        };
+        let (Some(person), Some(open)) = (list.people.get(ix), &self.open) else {
+            return;
+        };
+        let compose = self.compose.read(cx);
+        let cursor = compose.cursor();
+        if mention_at(&compose.value(), cursor).map(|(at, _)| at) != Some(list.at) {
+            return;
+        }
+        self.picked
+            .entry(open.id.clone())
+            .or_default()
+            .push(person.clone());
+        let text = mention_text(person);
+        self.compose.update(cx, |compose, cx| {
+            compose.set_selected_range(list.at..cursor, cx);
+            compose.replace(text, window, cx);
+            compose.focus(window, cx);
+        });
+        cx.notify();
     }
 }
 
@@ -1123,8 +1254,13 @@ impl Comrade {
                         })),
                 )
         });
+        let mentions = self
+            .mention_list
+            .as_ref()
+            .map(|list| mention_list(list, cx));
         let compose = column().flex_none().pt(px(8.0)).pb(px(20.0)).child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .bg(color(colors::SURFACE))
@@ -1138,7 +1274,8 @@ impl Comrade {
                         .px(px(14.0))
                         .py(px(10.0))
                         .text_size(px(14.0)),
-                ),
+                )
+                .children(mentions),
         );
 
         pane.child(header)
@@ -1371,6 +1508,58 @@ fn button(
         .hover(|style| style.bg(color(colors::SELECTED)))
         .child(label)
         .on_click(on_click)
+}
+
+/// The members you may be naming, over the compose box. A click picks one
+/// as it's pressed, before the box would lose the focus.
+fn mention_list(list: &MentionList, cx: &mut Context<Comrade>) -> Div {
+    div()
+        .absolute()
+        .bottom(relative(1.0))
+        .left(px(0.0))
+        .mb(px(6.0))
+        .w(px(340.0))
+        .p(px(4.0))
+        .rounded(px(8.0))
+        .bg(color(colors::SURFACE))
+        .border_1()
+        .border_color(color(colors::BORDER))
+        .flex()
+        .flex_col()
+        .children(list.people.iter().enumerate().map(|(ix, person)| {
+            div()
+                .id(ElementId::NamedInteger("mention".into(), ix as u64))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_baseline()
+                .gap(px(8.0))
+                .cursor_pointer()
+                // On the box's own colour, as your reactions are.
+                .when(ix == list.selected, |row| {
+                    row.bg(color(colors::ACCENT).opacity(0.16))
+                })
+                .when(ix != list.selected, |row| {
+                    row.hover(|style| style.bg(color(colors::SELECTED)))
+                })
+                .child(div().flex_none().child(person.name.clone()))
+                .children(person.email.clone().map(|email| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(color(colors::DIM))
+                        .child(email)
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.pick_mention(ix, window, cx);
+                    }),
+                )
+        }))
 }
 
 /// The scroller pads its rows apart and from the sides; the messages space

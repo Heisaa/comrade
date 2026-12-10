@@ -3,7 +3,9 @@
 
 use serde::Serialize;
 
+use crate::api::Person;
 use crate::graph::Graph;
+use crate::graph::models::{NewBody, NewMention, NewMentioned, NewMentionedUser, NewMessage};
 use crate::graph::urls::MAX_PAGE;
 use crate::store::{self, ChatRow, MemberRow, MessageRow, Store};
 use crate::{Result, timestamp};
@@ -186,19 +188,46 @@ pub async fn fetch_older(graph: &Graph, store: &Store, chat_id: &str) -> Result<
     Ok(at_start)
 }
 
-/// Send a plain-text message, quoting the message `quote` names if there
-/// is one, and store it so it shows at once (the notification for it
-/// arrives a few seconds later).
+/// What you wrote as Graph takes it: the text with each `@Name` of
+/// `mentions` as a mention.
+pub fn new_message(text: &str, mentions: &[Person]) -> NewMessage {
+    let names: Vec<&str> = mentions.iter().map(|p| p.name.as_str()).collect();
+    let (content, who) = crate::html::text_with_mentions(text, &names);
+    let mentions = who
+        .iter()
+        .enumerate()
+        .map(|(id, &k)| NewMention {
+            id: id as i64,
+            mention_text: mentions[k].name.clone(),
+            mentioned: NewMentioned {
+                user: NewMentionedUser {
+                    id: mentions[k].user_id.clone(),
+                    display_name: mentions[k].name.clone(),
+                    user_identity_type: "aadUser",
+                },
+            },
+        })
+        .collect();
+    NewMessage {
+        body: NewBody {
+            content_type: "html",
+            content,
+        },
+        mentions,
+    }
+}
+
+/// Send a message, quoting the message `quote` names if there is one, and
+/// store it so it shows at once (the notification for it arrives a few
+/// seconds later).
 pub async fn send_message(
     graph: &Graph,
     store: &Store,
     chat_id: &str,
-    text: &str,
+    message: &NewMessage,
     quote: Option<&str>,
 ) -> Result<()> {
-    let sent = graph
-        .send_message(chat_id, &crate::html::text_to_html(text), quote)
-        .await?;
+    let sent = graph.send_message(chat_id, message, quote).await?;
     let row = MessageRow::from_graph(chat_id, &sent)?;
     store.call(move |c| store::upsert_messages(c, &[row])).await
 }
@@ -324,6 +353,30 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn messages_with_mentions() {
+        let robin = Person {
+            user_id: "u-robin".into(),
+            name: "Robin Kline".into(),
+            email: None,
+        };
+        let message = new_message("look @Robin Kline", std::slice::from_ref(&robin));
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "body": {"contentType": "html", "content":
+                    "look <at id=\"0\">Robin Kline</at>"},
+                "mentions": [{"id": 0, "mentionText": "Robin Kline", "mentioned": {"user":
+                    {"id": "u-robin", "displayName": "Robin Kline", "userIdentityType": "aadUser"}}}],
+            })
+        );
+        // Without a mention, the text keeps its old form.
+        let text = new_message("a\nb", &[robin]);
+        assert_eq!(text.body.content, "a<br>b");
+        assert!(text.mentions.is_empty());
     }
 
     #[tokio::test]

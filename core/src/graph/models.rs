@@ -290,6 +290,49 @@ pub struct ConversationMember {
     pub roles: Vec<String>,
 }
 
+// ------------------------------------------------------------ sent
+
+/// A message to send, or the new version of one to edit.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMessage {
+    pub body: NewBody,
+    /// Sent even when empty, so an edit that takes a mention out clears
+    /// it.
+    pub mentions: Vec<NewMention>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewBody {
+    /// Always `html`.
+    pub content_type: &'static str,
+    pub content: String,
+}
+
+/// Who an `<at id="…">` in the body mentions.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMention {
+    pub id: i64,
+    pub mention_text: String,
+    pub mentioned: NewMentioned,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NewMentioned {
+    pub user: NewMentionedUser,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMentionedUser {
+    pub id: String,
+    pub display_name: String,
+    /// Always `aadUser`.
+    pub user_identity_type: &'static str,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

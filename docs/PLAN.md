@@ -17,7 +17,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
-- Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), writing @mentions, replying to a specific message in the terminal (the desktop window does)
+- Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), mentioning `@everyone`, replying to a specific message in the terminal (the desktop window does)
 - Saving attachments to disk; uploading files; animated GIFs in the terminal
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
@@ -171,6 +171,7 @@ v1 needs these Graph v1.0 calls, all under `https://graph.microsoft.com/v1.0`. C
 | Renew | `PATCH /subscriptions/{id}` | `Chat.ReadWrite` | New `expirationDateTime` |
 | Find old subscriptions | `GET /subscriptions` | `Chat.ReadWrite` | Delete leftovers from earlier runs; a duplicate subscription gets `409 Conflict` |
 | Unsubscribe | `DELETE /subscriptions/{id}` | `Chat.ReadWrite` | On exit, before sleep, and when Tailscale goes down |
+| Send with mentions | `POST /chats/{id}/messages` | `ChatMessage.Send` | `<at id="0">Name</at>` in the body and a `mentions` entry per tag |
 
 Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [list messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages), [send message](https://learn.microsoft.com/en-us/graph/api/chat-post-messages), [mark chat read](https://learn.microsoft.com/en-us/graph/api/chat-markchatreadforuser), [mark chat unread](https://learn.microsoft.com/en-us/graph/api/chat-markchatunreadforuser), [chat message notifications](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks).
 
@@ -392,6 +393,13 @@ Live updates were built before M2, since the subscription was the last open ques
 - [x] Reacting: `Command::React` adds your reaction to a message or takes it away, through `setReaction`/`unsetReaction` (v1.0, `ChatMessage.Send`, which comrade already asks for). The cache changes first, so it shows at once, and changes back with an error if Graph refuses; Teams' change notification brings the rest. Taking away a reaction an old client made retries with its old name (`like` for 👍), as the cache keeps those as emoji. Custom reactions, kept by name, can't be sent back. Both frontends offer Teams' six (`QUICK_REACTIONS`), and clicking a reaction under a message adds yours or takes it away. The window has them next to Reply when you point at a message and in its right-click menu, ticked when yours, in the colour emoji font: GPUI takes each character from the first font that has it and an emoji font can't come first, so they're set in a font without emoji of its own (DejaVu Sans has black and white ones) with fontconfig's emoji font as the fallback. The terminal picks a message with `e` or `+` (or a right-click): a bar beside it, the six numbered on a line under the messages, ↑↓ for another message and 1–6 to react; `[keys.pick]` binds the rest
 - [x] Select and copy message text: each paragraph is a `MessageText` element (gui/src/text.rs), styled runs that take part in gpui-base's window selection, which gpui-component's `Root` already draws and copies on Ctrl+C (the compose box hands Ctrl+C on when nothing in it is selected). A drag selects across messages, a double click a word, a triple click a paragraph, and a click on a link still opens it while a drag from one selects. The selection also goes to the primary selection for a middle click, read two frames after the mouse comes up, as a paragraph works out its selected text only in the frame after the selection reaches it. It covers what's on screen: gpui-base drops a selection once a paragraph at either end of it is no longer drawn, and the message list draws only the rows on screen, so scrolling clears it and a drag past the edge doesn't scroll. Selecting across a scroll would need the whole list to be one selection participant
 - [ ] Package it
+
+**What people would miss** (Dec 10, 2026)
+
+What a day with comrade instead of Teams would run into first, in both frontends.
+
+- [x] Writing @mentions: `@Name` in the text for a person in `mentions` becomes `<at id="n">Name</at>` with its `mentions` entry; the longest name wins, and an `@` inside a word is left alone. `ChatMessages.members` lists who can be mentioned. Both frontends list matching members as you type `@`; the window catches ↑↓, Enter, Tab and Esc for the list with `intercept_keystrokes` before the compose box sees them
+- [ ] Try it for real: a mention notifying someone
 
 ## Risks and open questions
 
