@@ -2,9 +2,10 @@
 //! `[keys]` in the config file.
 //!
 //! Keys are bound to actions in five places: the chat list and messages
-//! (`[keys]`), the compose box (`[keys.compose]`), the search box
-//! (`[keys.search]`), the list of links (`[keys.links]`) and picking a
-//! message to react to, reply to, edit or delete (`[keys.pick]`). Naming an
+//! (`[keys]`), the compose box (`[keys.compose]`), the search box and the
+//! people picker for a new chat (`[keys.search]`), the list of links
+//! (`[keys.links]`) and picking a message to react to, reply to, edit or
+//! delete (`[keys.pick]`). Naming an
 //! action in the config replaces its default keys. Quit, refresh and redraw
 //! work everywhere; while you type in a box, only with their keys that
 //! don't type text (`ctrl+c`, not `q`).
@@ -38,6 +39,7 @@ pub enum Action {
     Search,
     OpenLink,
     React,
+    NewChat,
     // Compose box.
     Send,
     Newline,
@@ -78,6 +80,7 @@ pub enum Context {
     /// The chat list and the messages.
     Panes,
     Compose,
+    /// The search box, and the people picker for a new chat.
     Search,
     Links,
     /// Picking a message to react to, reply to, edit or delete.
@@ -142,6 +145,7 @@ const PANES: &[(&str, Action, &[&str])] = &[
     ("open_link", Action::OpenLink, &["o"]),
     // Its keys are the [keys.pick] table.
     ("react", Action::React, &["e", "+"]),
+    ("new_chat", Action::NewChat, &["n"]),
 ];
 
 const COMPOSE: &[(&str, Action, &[&str])] = &[

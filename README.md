@@ -8,7 +8,8 @@ Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
 mark unread, key bindings, links and an Arch package (M4). The desktop
 window (M5) is in progress: see [Desktop window](#desktop-window). Both
-edit and delete your messages, write @mentions and send pictures.
+edit and delete your messages, write @mentions, send pictures and start
+chats.
 
 ## Try it
 
@@ -63,6 +64,7 @@ edit and delete your messages, write @mentions and send pictures.
    | / | Search | Search | |
    | o | Links, files and images in the open chat | Same | |
    | e / + | | Pick a message: react, reply, edit, delete | |
+   | n | New chat | New chat | |
    | Ctrl+V | | | Attach the image on the clipboard |
    | ↑ | | | In an empty box: edit your newest message |
    | Tab | Write | Write | Scroll with j/k |
@@ -125,6 +127,12 @@ edit and delete your messages, write @mentions and send pictures.
    Teams' 4 MB as JPEG. Attached images are listed above the box; Backspace
    in an empty box drops the last one. A message can be just images.
 
+   `n` starts a chat. Type a name: people from your chats show at once,
+   others in your organization a moment later. Enter starts a chat with the
+   person chosen, Tab adds them to the list for a group chat first, and
+   Backspace in an empty box takes the last one off. An existing one-on-one
+   chat opens rather than a new one.
+
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
    prefix, and results come newest first. ↑↓ choose a result, Enter shows it
@@ -164,9 +172,9 @@ The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
 copying text, the compose box, replying to a message with a quote, editing
-and deleting your messages, mentions, pictures, marking chats read and
-unread, key bindings, desktop notifications and the status line work;
-search and the list of links and images don't yet.
+and deleting your messages, mentions, pictures, starting chats, marking
+chats read and unread, key bindings, desktop notifications and the
+status line work; search and the list of links and images don't yet.
 
 | Key | Does |
 | --- | --- |
@@ -174,6 +182,7 @@ search and the list of links and images don't yet.
 | Esc | stop replying or editing |
 | ↑ in an empty compose box | edit your newest message |
 | Ctrl+V | paste text, or attach the image on the clipboard |
+| Ctrl+N | new chat |
 | Alt+↓ / Alt+↑, Ctrl+PgDn / Ctrl+PgUp | next / previous chat |
 | Ctrl+U | mark the open chat unread (or read again) |
 | Ctrl+R, F5 | refresh |
@@ -206,6 +215,13 @@ To send pictures, paste one (Ctrl+V), drop image files on the chat, or click
 + in the compose box to pick files. They wait above the box as thumbnails, ×
 takes one off, and a message can be just pictures. Teams takes PNG, JPEG and
 GIF, at most 4 MB each.
+
+New chat, at the top of the chat list (or Ctrl+N), finds people as you type
+their name: people from your chats at once, others in your organization a
+moment later. Click one or press Enter to add them, and start the chat with
+Start, or Enter with nothing typed. With two or more people it's a group
+chat, which you can name. An existing one-on-one chat opens rather than a
+new one.
 
 Reactions sit under their message, each emoji with how many used it; point
 at one to see who. Yours are on a light wash of the accent colour, and
@@ -300,6 +316,7 @@ mark_unread = ["u"]
 find = ["/"]                         # open the search
 open_link = ["o"]                    # list the open chat's links, files and images
 react = ["e", "+"]                   # pick a message to react to, reply to, edit or delete
+new_chat = ["n"]                     # find people and start a chat
 
 [keys.compose]          # while writing
 send = ["enter"]
@@ -337,6 +354,7 @@ refresh = ["ctrl+r", "f5"]
 next_chat = ["alt+down", "ctrl+pagedown"]
 previous_chat = ["alt+up", "ctrl+pageup"]
 mark_unread = ["ctrl+u"]             # the open chat; read again if it's unread
+new_chat = ["ctrl+n"]
 ```
 
 Keys are written like `"q"`, `"G"` (Shift is the capital), `"/"`, `"ctrl+r"`,

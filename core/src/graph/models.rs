@@ -290,6 +290,16 @@ pub struct ConversationMember {
     pub roles: Vec<String>,
 }
 
+/// `GET /users`: what `User.ReadBasic.All` may read of someone.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub mail: Option<String>,
+    pub user_principal_name: Option<String>,
+}
+
 // ------------------------------------------------------------ sent
 
 /// A message to send, or the new version of one to edit.

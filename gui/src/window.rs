@@ -19,12 +19,12 @@ use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, ElementId, Entity,
     ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
     ImageSource, KeyDownEvent, Keystroke, ListAlignment, MouseButton, ObjectFit, PathPromptOptions,
-    ScrollStrategy, SharedString, StrikethroughStyle, StyleRefinement, StyledImage, StyledText,
-    Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div, font, img,
-    prelude::*, px, relative, uniform_list,
+    ScrollStrategy, SharedString, Stateful, StrikethroughStyle, StyleRefinement, StyledImage,
+    StyledText, Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div,
+    font, img, prelude::*, px, relative, uniform_list,
 };
 use gpui_base::TextSelection;
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::tooltip::Tooltip;
@@ -199,6 +199,29 @@ struct MentionList {
     selected: usize,
 }
 
+/// Picking people to start a chat with, in place of the open chat.
+struct NewChat {
+    query: Entity<InputState>,
+    /// A group chat's name.
+    topic: Entity<InputState>,
+    /// What was searched for, trimmed: the results are for it.
+    searched: String,
+    /// The results, less the people picked.
+    found: Vec<Person>,
+    /// Still searching your organization.
+    searching: bool,
+    /// Why your organization couldn't be searched.
+    error: Option<String>,
+    picked: Vec<Person>,
+    /// The result Enter picks.
+    selected: usize,
+    /// Asked Teams to start the chat.
+    starting: bool,
+    /// Why it couldn't.
+    failed: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub struct Comrade {
     source: Source,
     runtime: tokio::runtime::Handle,
@@ -231,6 +254,8 @@ pub struct Comrade {
     /// Pictures to send with the next message in each chat.
     attached: HashMap<String, Vec<Attached>>,
     mention_list: Option<MentionList>,
+    /// Picking people for a new chat, in place of the open one.
+    new_chat: Option<NewChat>,
     /// The message a click on a quote scrolled to, lit up for a moment.
     flash: Option<String>,
     pending: Vec<Pending>,
@@ -322,6 +347,7 @@ impl Comrade {
             picked: HashMap::new(),
             attached: HashMap::new(),
             mention_list: None,
+            new_chat: None,
             flash: None,
             pending: Vec::new(),
             last_local_id: 0,
@@ -449,6 +475,38 @@ impl Comrade {
             }
             Event::Push(status) => self.push = Some(status),
             Event::Sync(status) => self.sync = Some(status),
+            Event::People {
+                query,
+                people,
+                complete,
+                error,
+            } => {
+                let Some(picker) = self.new_chat.as_mut().filter(|p| p.searched == query) else {
+                    return;
+                };
+                picker.found = people
+                    .into_iter()
+                    .filter(|p| !picker.picked.iter().any(|q| q.user_id == p.user_id))
+                    .collect();
+                picker.searching = !complete;
+                picker.error = error;
+                picker.selected = picker.selected.min(picker.found.len().saturating_sub(1));
+            }
+            Event::ChatStarted(result) => {
+                let Some(picker) = self.new_chat.as_mut().filter(|p| p.starting) else {
+                    return;
+                };
+                match result {
+                    Ok(chat_id) => {
+                        self.close_new_chat(cx);
+                        self.open_chat(chat_id, window, cx);
+                    }
+                    Err(why) => {
+                        picker.starting = false;
+                        picker.failed = Some(why);
+                    }
+                }
+            }
             // It signs in by itself at start.
             Event::SignedOut(why) => {
                 self.error = Some(format!(
@@ -546,6 +604,7 @@ impl Comrade {
 
     /// Show a chat, with what you were writing in it.
     fn open_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_new_chat(cx);
         if self.open.as_ref().is_none_or(|o| o.id != id) {
             self.mention_list = None;
             // Keep what you were writing in the chat you leave.
@@ -635,6 +694,7 @@ impl Comrade {
                     self.toggle_read(open.id.clone(), cx);
                 }
             }
+            Action::NewChat => self.open_new_chat(window, cx),
         }
     }
 
@@ -878,9 +938,10 @@ impl Comrade {
         self.error = None;
     }
 
-    /// The chat on screen while the window has focus.
+    /// The chat on screen while the window has focus: not while the new
+    /// chat picker covers it.
     fn looking_at(&self) -> Option<&str> {
-        if !self.active || !matches!(self.phase, Phase::Running) {
+        if !self.active || !matches!(self.phase, Phase::Running) || self.new_chat.is_some() {
             return None;
         }
         self.open.as_ref().map(|o| o.id.as_str())
@@ -927,32 +988,62 @@ impl Comrade {
 // ------------------------------------------- editing, mentions, pictures
 
 impl Comrade {
-    /// Keys taken before the compose box has them: the mention list's, and
-    /// ↑ in an empty box to edit your last message. Whether this one was.
+    /// Keys taken before the box with the focus has them: the mention
+    /// list's, ↑ in an empty compose box to edit your last message, and the
+    /// new chat picker's. Whether this one was.
     fn intercept(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if key.modifiers.modified() || !self.compose.focus_handle(cx).is_focused(window) {
+        if key.modifiers.modified() {
             return false;
         }
-        if let Some(list) = &mut self.mention_list {
-            let count = list.people.len().max(1);
-            match key.key.as_str() {
-                "up" => list.selected = (list.selected + count - 1) % count,
-                "down" => list.selected = (list.selected + 1) % count,
-                "enter" | "tab" => {
-                    let ix = list.selected;
-                    self.pick_mention(ix, window, cx);
+        if self.compose.focus_handle(cx).is_focused(window) {
+            if let Some(list) = &mut self.mention_list {
+                let count = list.people.len().max(1);
+                match key.key.as_str() {
+                    "up" => list.selected = (list.selected + count - 1) % count,
+                    "down" => list.selected = (list.selected + 1) % count,
+                    "enter" | "tab" => {
+                        let ix = list.selected;
+                        self.pick_mention(ix, window, cx);
+                    }
+                    "escape" => self.mention_list = None,
+                    _ => return false,
                 }
-                "escape" => self.mention_list = None,
-                _ => return false,
+                cx.notify();
+                return true;
             }
-            cx.notify();
-            return true;
+            return key.key == "up"
+                && self.compose.read(cx).value().is_empty()
+                && self.edit_last(window, cx);
         }
-        key.key == "up" && self.compose.read(cx).value().is_empty() && self.edit_last(window, cx)
+        let Some(picker) = &mut self.new_chat else {
+            return false;
+        };
+        if !picker.query.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let count = picker.found.len();
+        match key.key.as_str() {
+            "up" if count > 0 => picker.selected = (picker.selected + count - 1) % count,
+            "down" if count > 0 => picker.selected = (picker.selected + 1) % count,
+            // Takes back the last person picked.
+            "backspace"
+                if picker.query.read(cx).value().is_empty() && !picker.picked.is_empty() =>
+            {
+                picker.picked.pop();
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
-    /// Escape stops an edit or a reply: whether it did.
+    /// Escape closes the new chat picker, or stops an edit or a reply:
+    /// whether it did.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_new_chat(cx) {
+            self.focus_compose(window, cx);
+            return true;
+        }
         self.cancel_edit(window, cx) || self.cancel_reply(cx)
     }
 
@@ -1246,6 +1337,154 @@ fn forget(picture: &Attached, cx: &mut App) {
     ImageSource::from(picture.thumbnail.clone()).remove_asset(cx);
 }
 
+// ---------------------------------------------------------------- new chat
+
+impl Comrade {
+    /// Pick people to start a chat with, in place of the open chat.
+    fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Running) {
+            return;
+        }
+        if self.new_chat.is_none() {
+            let query = cx
+                .new(|cx| InputState::new(window, cx).placeholder("Type a name or email address"));
+            let topic =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Group name (optional)"));
+            let subscriptions = vec![
+                cx.subscribe_in(&query, window, Self::on_people_query),
+                cx.subscribe_in(&topic, window, |this, _, event, _, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.start_chat(cx);
+                    }
+                }),
+            ];
+            self.mention_list = None;
+            self.new_chat = Some(NewChat {
+                query,
+                topic,
+                searched: String::new(),
+                found: Vec::new(),
+                searching: false,
+                error: None,
+                picked: Vec::new(),
+                selected: 0,
+                starting: false,
+                failed: None,
+                _subscriptions: subscriptions,
+            });
+        }
+        if let Some(picker) = &self.new_chat {
+            picker.query.update(cx, |query, cx| query.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Close the new chat picker: whether it was open.
+    fn close_new_chat(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(picker) = self.new_chat.take() else {
+            return false;
+        };
+        if !picker.searched.is_empty() {
+            self.command(Command::FindPeople {
+                query: String::new(),
+            });
+        }
+        // The open chat is in sight again.
+        self.mark_read_if_looking(cx);
+        cx.notify();
+        true
+    }
+
+    fn on_people_query(
+        &mut self,
+        query: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = &mut self.new_chat else {
+            return;
+        };
+        match event {
+            // Search as you type.
+            InputEvent::Change => {
+                let text = query.read(cx).value().trim().to_owned();
+                if text == picker.searched {
+                    return;
+                }
+                picker.searched = text.clone();
+                picker.found.clear();
+                picker.selected = 0;
+                picker.error = None;
+                picker.searching = !text.is_empty();
+                self.command(Command::FindPeople { query: text });
+                cx.notify();
+            }
+            // Picks the one chosen; with nothing typed, starts the chat.
+            InputEvent::PressEnter { .. } => {
+                if picker.searched.is_empty() {
+                    self.start_chat(cx);
+                } else if let Some(person) = picker.found.get(picker.selected).cloned() {
+                    self.add_person(person, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_person(&mut self, person: Person, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.new_chat else {
+            return;
+        };
+        if !picker.picked.iter().any(|p| p.user_id == person.user_id) {
+            picker.picked.push(person);
+        }
+        picker.failed = None;
+        // The search is done with: clear it for the next person.
+        picker.query.update(cx, |query, cx| {
+            query.set_value("", window, cx);
+            query.focus(window, cx);
+        });
+        let searched = !std::mem::take(&mut picker.searched).is_empty();
+        picker.found.clear();
+        picker.searching = false;
+        picker.error = None;
+        picker.selected = 0;
+        if searched {
+            self.command(Command::FindPeople {
+                query: String::new(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn remove_person(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(picker) = &mut self.new_chat
+            && ix < picker.picked.len()
+        {
+            picker.picked.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Start a chat with the people picked; it opens once Teams has it.
+    fn start_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = &mut self.new_chat else {
+            return;
+        };
+        if picker.picked.is_empty() || picker.starting {
+            return;
+        }
+        let topic = picker.topic.read(cx).value().trim().to_owned();
+        let topic = (picker.picked.len() > 1 && !topic.is_empty()).then_some(topic);
+        picker.starting = true;
+        picker.failed = None;
+        let people = picker.picked.clone();
+        self.command(Command::StartChat { people, topic });
+        cx.notify();
+    }
+}
+
 /// Of a batch of updates, every chat list but the last and every message
 /// list but the last are already out of date.
 fn latest(batch: Vec<Update>) -> impl Iterator<Item = Update> {
@@ -1309,7 +1548,8 @@ impl Render for Comrade {
             .line_height(px(20.0))
             // After the compose box, which keeps the keys it uses.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // Escape stops an edit or a reply, wherever the focus is.
+                // Escape closes the new chat picker, or stops an edit or a
+                // reply, wherever the focus is.
                 let key = &event.keystroke;
                 if key.key == "escape" && !key.modifiers.modified() && this.escape(window, cx) {
                     cx.stop_propagation();
@@ -1348,11 +1588,11 @@ impl Render for Comrade {
 
 impl Comrade {
     fn chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .child(self.sidebar(cx))
-            .child(self.chat_pane(window, cx))
+        let pane = match &self.new_chat {
+            Some(picker) => self.new_chat_pane(picker, cx),
+            None => self.chat_pane(window, cx),
+        };
+        div().size_full().flex().child(self.sidebar(cx)).child(pane)
     }
 
     /// The chat list under its heading, and how things are going at its
@@ -1399,13 +1639,29 @@ impl Comrade {
                 div()
                     .flex_none()
                     .h(px(HEADER_HEIGHT))
-                    .px(px(20.0))
+                    .pl(px(20.0))
+                    .pr(px(12.0))
                     .flex()
                     .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(colors::DIM))
-                    .child("Chats"),
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(colors::DIM))
+                            .child("Chats"),
+                    )
+                    .child(
+                        small_button("new-chat", "New chat")
+                            .when(self.new_chat.is_some(), |button| {
+                                button
+                                    .bg(color(colors::SELECTED))
+                                    .text_color(color(colors::TEXT))
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_new_chat(window, cx)
+                            })),
+                    ),
             )
             .child(list)
             .child(self.status(cx))
@@ -1723,6 +1979,201 @@ impl Comrade {
             .into_any_element()
     }
 
+    /// Picking people for a new chat: who's picked, a search for more, and
+    /// a group name once there are two.
+    fn new_chat_pane(&self, picker: &NewChat, cx: &mut Context<Self>) -> AnyElement {
+        let header = column()
+            .flex_none()
+            .h(px(HEADER_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("New chat"),
+            )
+            .child(
+                small_button("cancel-new-chat", "Cancel").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
+                        this.close_new_chat(cx);
+                        this.focus_compose(window, cx);
+                    },
+                )),
+            );
+        let chips = picker.picked.iter().enumerate().map(|(ix, person)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded_full()
+                .bg(color(colors::SELECTED))
+                .text_size(px(13.0))
+                .child(person.name.clone())
+                .child(
+                    div()
+                        .id(ElementId::NamedInteger("unpick".into(), ix as u64))
+                        .px(px(5.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_color(color(colors::DIM))
+                        .hover(|style| style.text_color(color(colors::TEXT)))
+                        .child("×")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.remove_person(ix, cx)
+                        })),
+                )
+        });
+        let to = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(10.0))
+            .bg(color(colors::SURFACE))
+            .child(div().text_color(color(colors::DIM)).child("To:"))
+            .children(chips)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .child(Input::new(&picker.query).appearance(false)),
+            );
+        let group = (picker.picked.len() > 1).then(|| {
+            div()
+                // The input pads itself: its words line up with "To:".
+                .px(px(4.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(color(colors::SURFACE))
+                .child(Input::new(&picker.topic).appearance(false))
+        });
+        let results = picker.found.iter().enumerate().map(|(ix, person)| {
+            let pick = person.clone();
+            div()
+                .id(ElementId::NamedInteger("person".into(), ix as u64))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .flex()
+                .items_baseline()
+                .gap(px(10.0))
+                .cursor_pointer()
+                .when(ix == picker.selected, |row| row.bg(color(colors::SELECTED)))
+                .when(ix != picker.selected, |row| {
+                    row.hover(|style| style.bg(color(colors::HOVER)))
+                })
+                .child(div().flex_none().child(person.name.clone()))
+                .children(person.email.clone().map(|email| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(color(colors::DIM))
+                        .child(email)
+                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.add_person(pick.clone(), window, cx)
+                }))
+        });
+        let note = if let Some(failed) = &picker.failed {
+            Some((format!("Couldn't start the chat: {failed}"), colors::BAD))
+        } else if picker.starting {
+            Some(("Starting the chat…".to_owned(), colors::DIM))
+        } else if picker.searched.is_empty() {
+            None
+        } else if picker.searching {
+            Some(("Searching…".to_owned(), colors::DIM))
+        } else if let Some(error) = &picker.error {
+            Some((
+                format!("Couldn't search your organization: {error}"),
+                colors::WARN,
+            ))
+        } else if picker.found.is_empty() {
+            Some(("No one found.".to_owned(), colors::DIM))
+        } else {
+            None
+        };
+        let hint = match picker.picked.len() {
+            0 => "Pick the people to chat with.",
+            1 => "Press Enter with nothing typed, or Start, to chat with them.",
+            _ => "Press Enter with nothing typed, or Start, to start the group chat.",
+        };
+        let ready = !picker.picked.is_empty() && !picker.starting;
+        let start = div()
+            .id("start-chat")
+            .flex_none()
+            .px(px(14.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(color(colors::SURFACE))
+            .text_color(color(if ready { colors::TEXT } else { colors::DIM }))
+            .child("Start")
+            .when(ready, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color(colors::SELECTED)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_chat(cx)))
+            });
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                column()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(to)
+                    .children(group)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(2.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(color(colors::DIM))
+                                    .child(hint),
+                            )
+                            .child(start),
+                    )
+                    .children(note.map(|(text, rgb)| {
+                        div()
+                            .px(px(12.0))
+                            .whitespace_normal()
+                            .text_size(px(12.0))
+                            .text_color(color(rgb))
+                            .child(text)
+                    }))
+                    .child(
+                        div()
+                            .id("people")
+                            .flex_1()
+                            .min_h_0()
+                            .pb(px(20.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(results),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// The last thing that went wrong; clicking it dismisses it.
     fn error_line(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let error = self.error.clone()?;
@@ -1922,6 +2373,25 @@ fn notice(text: &str, url: Option<String>, retry: Option<ClickHandler>) -> AnyEl
             notice.child(button("retry", "Try again", retry))
         })
         .into_any_element()
+}
+
+/// A quiet button in a header: dim words that light up under the pointer.
+fn small_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(color(colors::DIM))
+        .hover(|style| {
+            style
+                .bg(color(colors::SELECTED))
+                .text_color(color(colors::TEXT))
+        })
+        .child(label)
 }
 
 fn button(

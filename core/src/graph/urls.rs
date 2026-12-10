@@ -193,6 +193,39 @@ impl Urls {
         )
     }
 
+    /// Start a chat.
+    pub fn create_chat(&self) -> String {
+        format!("{}/chats", self.base)
+    }
+
+    /// People in your organization whose name starts with each word of
+    /// `query` (or whose address starts with it, for one word). Needs
+    /// `ConsistencyLevel: eventual`.
+    pub fn find_users(&self, query: &str, top: u32) -> String {
+        // Quotes and backslashes would end the search term early.
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(|w| w.replace(['"', '\\'], ""))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let search = match words.as_slice() {
+            [one] => format!("\"displayName:{one}\" OR \"mail:{one}\""),
+            words => words
+                .iter()
+                .map(|w| format!("\"displayName:{w}\""))
+                .collect::<Vec<_>>()
+                .join(" AND "),
+        };
+        self.with_query(
+            "/users",
+            &[
+                ("$search", &search),
+                ("$select", "id,displayName,mail,userPrincipalName"),
+                ("$top", &top.to_string()),
+            ],
+        )
+    }
+
     pub fn mark_read(&self, chat_id: &str) -> String {
         format!(
             "{}/chats/{}/markChatReadForUser",
@@ -408,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn your_messages() {
+    fn your_messages_and_chats() {
         const USER: &str = "48d31887-5fad-4d73-a9f5-3c356e68a038";
         assert_eq!(
             urls().message(CHAT, "1615971548136"),
@@ -422,6 +455,28 @@ mod tests {
             urls().delete_message(USER, CHAT, "1615971548136", true),
             format!("{B}/users/{USER}/chats/{CHAT}/messages/1615971548136/undoSoftDelete")
         );
+        assert_eq!(urls().create_chat(), format!("{B}/chats"));
+    }
+
+    #[test]
+    fn find_users() {
+        let url = urls().find_users("rob", 20);
+        assert!(url.starts_with(&format!("{B}/users?$search=")), "{url}");
+        assert_eq!(
+            param(&url, "$search").unwrap(),
+            r#""displayName:rob" OR "mail:rob""#
+        );
+        assert_eq!(
+            param(&urls().find_users("  robin \"kl\\ ", 20), "$search").unwrap(),
+            r#""displayName:robin" AND "displayName:kl""#
+        );
+        assert_eq!(
+            param(&url, "$select").unwrap(),
+            "id,displayName,mail,userPrincipalName"
+        );
+        // Nothing typed can add a parameter.
+        let url = urls().find_users("a&$top=999", 20);
+        assert_eq!(param(&url, "$top").unwrap(), "20");
     }
 
     #[test]

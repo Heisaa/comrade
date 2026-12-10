@@ -48,7 +48,7 @@ The whole project depends on one app registration that your tenant allows; check
 | `User.Read` | Your own profile and user ID | No | v1 |
 | `Chat.ReadWrite` | List chats, read messages, mark chats read and unread, subscribe to new messages | No | v1 |
 | `ChatMessage.Send` | Send chat messages | No | v1 |
-| `User.ReadBasic.All` | Names and photos of chat members | No | v1 |
+| `User.ReadBasic.All` | Names and photos of chat members; finding people to start a chat with | No | v1 |
 | `Presence.Read.All` | Colleagues' presence | No | Later |
 | `Channel.ReadBasic.All` | List channels in your teams | No | Later |
 | `ChannelMessage.Send` | Post in channels | No | Later |
@@ -174,6 +174,8 @@ v1 needs these Graph v1.0 calls, all under `https://graph.microsoft.com/v1.0`. C
 | Send with mentions or images | `POST /chats/{id}/messages` | `ChatMessage.Send` | `<at id="0">Name</at>` in the body and a `mentions` entry per tag; images as `hostedContents` (base64, at most 4 MB each) that the body's `<img src="../hostedContents/1/$value">` points at |
 | Edit your message | `PATCH /chats/{id}/messages/{id}` | `Chat.ReadWrite` | New `body` and `mentions`; `204`. The body keeps the old one's `<attachment>` tags so quotes and files stay. Then `GET` the message to cache it |
 | Delete your message, or bring it back | `POST /users/{my-id}/chats/{id}/messages/{id}/softDelete` (`undoSoftDelete`) | `Chat.ReadWrite` | No body; `204`. Only under `/users/{id}` |
+| Find people | `GET /users?$search="displayName:rob" OR "mail:rob"&$select=id,displayName,mail,userPrincipalName` | `User.ReadBasic.All` | Needs `ConsistencyLevel: eventual`. Several words: each must start a word of the name. Asked once typing pauses for 300 ms, after the cached members who match |
+| Start a chat | `POST /chats` | `Chat.ReadWrite` | `oneOnOne` for one other person (the existing chat comes back if there is one), `group` for more, each member `owner` bound as `users('{id}')`; not retried after a 503 |
 
 Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [list messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages), [send message](https://learn.microsoft.com/en-us/graph/api/chat-post-messages), [mark chat read](https://learn.microsoft.com/en-us/graph/api/chat-markchatreadforuser), [mark chat unread](https://learn.microsoft.com/en-us/graph/api/chat-markchatunreadforuser), [chat message notifications](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks).
 
@@ -403,7 +405,8 @@ What a day with comrade instead of Teams would run into first, in both frontends
 - [x] Editing and deleting your messages: `Command::Edit` goes through the outbox with sends, as a `PATCH` of the body and mentions that keeps the old body's `<attachment>` tags (quotes and files stay), then a `GET` to cache it; `Event::Sent` answers it, so a failed edit goes back into the box. `edit_draft` turns a message into compose-box text with `@Name` mentions, joining newer Teams' one-`<at>`-per-word mentions into one. Messages with images can't be edited (the edit would lose them), and formatting becomes plain text. `Command::Delete` soft-deletes and shows it at once (keeping `modified_at`, so Teams' version replaces it); `Command::Undelete` brings it back. In the terminal, the message picker (`e`) gained `r` reply (the terminal can reply with a quote now), `e` edit and `d` delete (asks first; brings back a deleted one), and ↑ in an empty box edits your newest message. The window has Edit and Delete next to Reply and in the right-click menu, an "Editing your message" bar like the reply's, ↑ in an empty box, and "You deleted this message" with Undo
 - [x] Writing @mentions: `@Name` in the text for a person in `mentions` becomes `<at id="n">Name</at>` with its `mentions` entry; the longest name wins, and an `@` inside a word is left alone. `ChatMessages.members` lists who can be mentioned. Both frontends list matching members as you type `@`; the window catches ↑↓, Enter, Tab and Esc for the list with `intercept_keystrokes` before the compose box sees them
 - [x] Pasting images: `Command::Send` takes `pictures` (PNG, JPEG or GIF, at most 4 MB each), sent as `hostedContents` and shown at most 500 by 400. The terminal reads the clipboard with `wl-paste` or `xclip` (Ctrl+V), converting other types to PNG and large ones to JPEG. The window takes pasted images, dropped files and a file picker (+), checks them with the `image` crate, and shows thumbnails above the box; a failed send puts back the text and pictures
-- [ ] Try them for real: edit, delete and undo, a mention notifying someone, and a pasted screenshot from both clipboards
+- [x] Starting chats: `Command::FindPeople` answers at once from cached members, then from `GET /users?$search` once typing pauses; `Command::StartChat` creates a one-on-one or group chat (or finds the one-on-one), caches it with its members and answers with `Event::ChatStarted`. The terminal's `n` opens a people picker in the chat list's place; the window's New chat (Ctrl+N, `[keys.gui] new_chat`) puts one in the messages' place, with chips for the people picked and a name for a group chat
+- [ ] Try them for real: edit, delete and undo, a mention notifying someone, a pasted screenshot from both clipboards, and starting a one-on-one and a group chat
 
 ## Risks and open questions
 

@@ -20,6 +20,8 @@ pub enum Action {
     PreviousChat,
     /// The open chat: unread, or read again if it is.
     MarkUnread,
+    /// Pick people to start a chat with.
+    NewChat,
 }
 
 /// Action names, actions and default keys.
@@ -38,6 +40,7 @@ const DEFAULTS: &[(&str, Action, &[&str])] = &[
     ),
     // As in Outlook.
     ("mark_unread", Action::MarkUnread, &["ctrl+u"]),
+    ("new_chat", Action::NewChat, &["ctrl+n"]),
 ];
 
 const TABLE: &str = "[keys.gui]";
@@ -203,6 +206,7 @@ mod tests {
             Some(Action::PreviousChat)
         );
         assert_eq!(map.action(&pressed("ctrl-u")), Some(Action::MarkUnread));
+        assert_eq!(map.action(&pressed("ctrl-n")), Some(Action::NewChat));
         assert_eq!(map.action(&pressed("q")), None);
         assert_eq!(map.action(&pressed("ctrl-shift-u")), None);
     }
@@ -239,7 +243,7 @@ mod tests {
         let error = |pairs: &[(&str, &[&str])]| Keymap::new(&keys(pairs)).unwrap_err();
         assert_eq!(
             error(&[("find", &["ctrl+f"])]),
-            "[keys.gui]: there's no action \"find\"; the actions are quit, refresh, next_chat, previous_chat, mark_unread"
+            "[keys.gui]: there's no action \"find\"; the actions are quit, refresh, next_chat, previous_chat, mark_unread, new_chat"
         );
         assert_eq!(
             error(&[("quit", &["ctrl+nope"])]),
@@ -255,5 +259,20 @@ mod tests {
             error(&[("quit", &["ctrl+u"])]),
             "[keys.gui]: \"ctrl+u\" is bound to both quit and mark_unread"
         );
+        assert_eq!(
+            error(&[("new_chat", &["n"])]),
+            "[keys.gui] new_chat: \"n\" would stop you typing it; use a key with ctrl or alt"
+        );
+    }
+
+    #[test]
+    fn new_chat_can_move() {
+        let map = Keymap::new(&keys(&[("new_chat", &["ctrl+shift+n", "alt+n"])])).unwrap();
+        assert_eq!(map.action(&pressed("ctrl-shift-n")), Some(Action::NewChat));
+        assert_eq!(map.action(&pressed("alt-n")), Some(Action::NewChat));
+        assert_eq!(map.action(&pressed("ctrl-n")), None);
+        // Its old key is free for another action.
+        let map = Keymap::new(&keys(&[("new_chat", &[]), ("refresh", &["ctrl+n"])])).unwrap();
+        assert_eq!(map.action(&pressed("ctrl-n")), Some(Action::Refresh));
     }
 }

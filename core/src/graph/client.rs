@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::Urls;
-use super::models::{Chat, ChatMessage, ConversationMember, ErrorBody, Me, NewMessage, Page};
+use super::models::{Chat, ChatMessage, ConversationMember, ErrorBody, Me, NewMessage, Page, User};
 use crate::auth::{Auth, snippet};
 use crate::{Error, Result, random};
 
@@ -111,7 +111,7 @@ impl Graph {
             None => {
                 let url = self.urls.send_message(chat_id);
                 let response = self
-                    .send(Method::POST, &url, Some(message), Retry::OnlyIfRefused)
+                    .send(Method::POST, &url, Some(message), Retry::OnlyIfRefused, &[])
                     .await;
                 (url, response)
             }
@@ -122,7 +122,7 @@ impl Graph {
                     reply_message: message,
                 };
                 let response = self
-                    .send(Method::POST, &url, Some(&reply), Retry::OnlyIfRefused)
+                    .send(Method::POST, &url, Some(&reply), Retry::OnlyIfRefused, &[])
                     .await;
                 (url, response)
             }
@@ -138,7 +138,7 @@ impl Graph {
         message: &NewMessage,
     ) -> Result<()> {
         let url = self.urls.message(chat_id, message_id);
-        self.send(Method::PATCH, &url, Some(message), Retry::Throttled)
+        self.send(Method::PATCH, &url, Some(message), Retry::Throttled, &[])
             .await?;
         Ok(())
     }
@@ -160,9 +160,67 @@ impl Graph {
             .await
     }
 
+    /// Start a chat with these people (Entra user IDs), you included; a
+    /// group chat with more than two, under `topic` if there is one. A
+    /// one-on-one chat that exists already comes back as it is.
+    pub async fn create_chat(&self, user_ids: &[&str], topic: Option<&str>) -> Result<Chat> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct NewChat<'a> {
+            chat_type: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            topic: Option<&'a str>,
+            members: Vec<NewMember>,
+        }
+        #[derive(Serialize)]
+        struct NewMember {
+            #[serde(rename = "@odata.type")]
+            kind: &'static str,
+            roles: [&'static str; 1],
+            #[serde(rename = "user@odata.bind")]
+            user: String,
+        }
+        let group = user_ids.len() > 2;
+        let chat = NewChat {
+            chat_type: if group { "group" } else { "oneOnOne" },
+            topic: topic.filter(|t| group && !t.trim().is_empty()),
+            members: user_ids
+                .iter()
+                .map(|id| NewMember {
+                    kind: "#microsoft.graph.aadUserConversationMember",
+                    roles: ["owner"],
+                    // Graph's own address, whatever `urls` points at.
+                    user: format!("{}/users('{id}')", super::urls::GRAPH_V1),
+                })
+                .collect(),
+        };
+        let url = self.urls.create_chat();
+        // Not repeated after a 503: the chat may exist by then.
+        let response = self
+            .send(Method::POST, &url, Some(&chat), Retry::OnlyIfRefused, &[])
+            .await?;
+        decode(response, &url).await
+    }
+
+    /// People in your organization matching `query`, by name or address.
+    pub async fn find_users(&self, query: &str, top: u32) -> Result<Vec<User>> {
+        let url = self.urls.find_users(query, top);
+        let response = self
+            .send(
+                Method::GET,
+                &url,
+                None::<&()>,
+                Retry::Throttled,
+                &[("ConsistencyLevel", "eventual")],
+            )
+            .await?;
+        let page: Page<User> = decode(response, &url).await?;
+        Ok(page.value)
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let response = self
-            .send(Method::GET, url, None::<&()>, Retry::Throttled)
+            .send(Method::GET, url, None::<&()>, Retry::Throttled, &[])
             .await?;
         decode(response, url).await
     }
@@ -170,7 +228,7 @@ impl Graph {
     /// A file, such as an image in a message, up to `max` bytes.
     pub async fn get_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>> {
         let response = self
-            .send(Method::GET, url, None::<&()>, Retry::Throttled)
+            .send(Method::GET, url, None::<&()>, Retry::Throttled, &[])
             .await?;
         read_at_most(response, max).await
     }
@@ -203,34 +261,34 @@ impl Graph {
 
     pub async fn post<B: Serialize, T: DeserializeOwned>(&self, url: &str, body: &B) -> Result<T> {
         let response = self
-            .send(Method::POST, url, Some(body), Retry::Throttled)
+            .send(Method::POST, url, Some(body), Retry::Throttled, &[])
             .await?;
         decode(response, url).await
     }
 
     /// POST that answers `204 No Content`, like `markChatReadForUser`.
     pub async fn post_no_content<B: Serialize>(&self, url: &str, body: &B) -> Result<()> {
-        self.send(Method::POST, url, Some(body), Retry::Throttled)
+        self.send(Method::POST, url, Some(body), Retry::Throttled, &[])
             .await?;
         Ok(())
     }
 
     /// POST with no body, answered with no content, like `softDelete`.
     pub async fn post_empty(&self, url: &str) -> Result<()> {
-        self.send(Method::POST, url, None::<&()>, Retry::Throttled)
+        self.send(Method::POST, url, None::<&()>, Retry::Throttled, &[])
             .await?;
         Ok(())
     }
 
     pub async fn patch<B: Serialize, T: DeserializeOwned>(&self, url: &str, body: &B) -> Result<T> {
         let response = self
-            .send(Method::PATCH, url, Some(body), Retry::Throttled)
+            .send(Method::PATCH, url, Some(body), Retry::Throttled, &[])
             .await?;
         decode(response, url).await
     }
 
     pub async fn delete(&self, url: &str) -> Result<()> {
-        self.send(Method::DELETE, url, None::<&()>, Retry::Throttled)
+        self.send(Method::DELETE, url, None::<&()>, Retry::Throttled, &[])
             .await?;
         Ok(())
     }
@@ -241,6 +299,7 @@ impl Graph {
         url: &str,
         body: Option<&B>,
         retry: Retry,
+        headers: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
         let mut renewed = false;
         let mut attempt = 0;
@@ -248,6 +307,9 @@ impl Graph {
             attempt += 1;
             let token = self.auth.access_token().await?;
             let mut request = self.http.request(method.clone(), url).bearer_auth(&token);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
             if let Some(body) = body {
                 request = request.json(body);
             }

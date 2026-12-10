@@ -339,6 +339,74 @@ async fn refetch_message(
     store.call(move |c| store::upsert_messages(c, &[row])).await
 }
 
+/// Start a chat with `people` (and you), and cache it with them as its
+/// members. Returns its ID; a one-on-one chat that existed already keeps
+/// its own.
+pub async fn start_chat(
+    graph: &Graph,
+    store: &Store,
+    me: &str,
+    people: &[Person],
+    topic: Option<&str>,
+) -> Result<String> {
+    let mut ids: Vec<&str> = vec![me];
+    for person in people {
+        if !ids.contains(&person.user_id.as_str()) {
+            ids.push(&person.user_id);
+        }
+    }
+    if ids.len() < 2 {
+        return Err(Error::Refused("pick someone to chat with".into()));
+    }
+    let chat = graph.create_chat(&ids, topic).await?;
+    let row = ChatRow::from_graph(&chat)?;
+    let id = row.id.clone();
+    // Its members now, so the chat list names it at once; the people you
+    // picked if that fails.
+    let members: Vec<MemberRow> = match graph.members(&id).await {
+        Ok(members) => members.iter().filter_map(MemberRow::from_graph).collect(),
+        Err(e) => {
+            tracing::warn!(chat = id, "couldn't fetch a new chat's members: {e}");
+            people
+                .iter()
+                .map(|p| MemberRow {
+                    user_id: p.user_id.clone(),
+                    display_name: Some(p.name.clone()),
+                    email: p.email.clone(),
+                })
+                .collect()
+        }
+    };
+    store
+        .call(move |c| {
+            store::upsert_chat(c, &row)?;
+            store::set_members(c, &row.id, &members)
+        })
+        .await?;
+    Ok(id)
+}
+
+/// People in your organization matching `query`, as Graph finds them, not
+/// you.
+pub async fn find_people(graph: &Graph, me: &str, query: &str) -> Result<Vec<Person>> {
+    Ok(graph
+        .find_users(query, FIND_PEOPLE)
+        .await?
+        .into_iter()
+        .filter(|u| u.id != me)
+        .filter_map(|u| {
+            Some(Person {
+                name: u.display_name.filter(|n| !n.trim().is_empty())?,
+                email: u.mail.or(u.user_principal_name),
+                user_id: u.id,
+            })
+        })
+        .collect())
+}
+
+/// People asked of Graph at most per search.
+pub const FIND_PEOPLE: u32 = 20;
+
 /// Mark a chat read for you, in Teams and in the cache.
 pub async fn mark_read(
     graph: &Graph,

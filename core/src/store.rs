@@ -1009,6 +1009,56 @@ pub fn mark_deleted(conn: &Connection, chat_id: &str, message_id: &str, at: i64)
     Ok(())
 }
 
+/// People the cache knows from chats' members, except `my_user_id`, by
+/// name: each word of `query` starts a word of their name, or the one word
+/// starts their address. At most `limit`, by name.
+pub fn find_users(
+    conn: &Connection,
+    query: &str,
+    my_user_id: &str,
+    limit: usize,
+) -> Result<Vec<MemberRow>> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, display_name, email FROM users
+         WHERE id != ?1 AND display_name IS NOT NULL AND TRIM(display_name) != ''
+         ORDER BY display_name COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([my_user_id], |r| {
+        Ok(MemberRow {
+            user_id: r.get(0)?,
+            display_name: r.get(1)?,
+            email: r.get(2)?,
+        })
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let row = row?;
+        let name = row.display_name.as_deref().unwrap_or("").to_lowercase();
+        let name_words: Vec<&str> = name
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '-' | '.'))
+            .collect();
+        let by_name = words
+            .iter()
+            .all(|w| name_words.iter().any(|n| n.starts_with(w.as_str())));
+        let by_address = words.len() == 1
+            && row
+                .email
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase().starts_with(&words[0]));
+        if by_name || by_address {
+            found.push(row);
+            if found.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// A cached user's display name.
 pub fn user_name(conn: &Connection, user_id: &str) -> Result<Option<String>> {
     Ok(conn

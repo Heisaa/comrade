@@ -48,6 +48,8 @@ pub enum Focus {
     Links,
     /// Picking a message to react to, reply to, edit or delete.
     React,
+    /// Finding people for a new chat, in the chat list's place.
+    People,
 }
 
 pub struct Ui {
@@ -71,6 +73,8 @@ pub struct Ui {
     pub mention: Option<Mentioning>,
     /// Esc hid the list of people for the `@` here (row, column).
     mention_hidden: Option<(usize, usize)>,
+    /// Starting a new chat: finding the people.
+    pub new_chat: Option<NewChat>,
     /// Worth saying, but not an error: gone with the next key.
     pub notice: Option<String>,
     /// Messages on their way to Graph.
@@ -366,6 +370,34 @@ pub struct Mentioning {
     pub selected: usize,
 }
 
+/// Finding people to start a chat with.
+#[derive(Debug, Default)]
+pub struct NewChat {
+    pub query: String,
+    pub people: Vec<Person>,
+    pub list: ListState,
+    /// Your organization was searched too.
+    pub complete: bool,
+    pub error: Option<String>,
+    /// Added with Tab: the chat is with them, and whoever is chosen.
+    pub to: Vec<Person>,
+    /// Asked the core to start it.
+    pub starting: bool,
+}
+
+impl NewChat {
+    /// Everyone the chat would be with: those added, and the one chosen.
+    pub fn people(&self) -> Vec<Person> {
+        let mut people = self.to.clone();
+        if let Some(chosen) = self.list.selected().and_then(|i| self.people.get(i))
+            && !people.iter().any(|p| p.user_id == chosen.user_id)
+        {
+            people.push(chosen.clone());
+        }
+        people
+    }
+}
+
 impl OpenChat {
     pub fn new(id: String) -> Self {
         Self {
@@ -564,6 +596,26 @@ async fn event_loop(
     }
 }
 
+/// Editing a one-line query: letters, Backspace, Ctrl+U (clear) and
+/// Ctrl+W (delete a word). Whether it changed.
+fn edit_query(query: &mut String, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Backspace => {
+            query.pop();
+        }
+        KeyCode::Char('u') if ctrl => query.clear(),
+        KeyCode::Char('w') if ctrl => {
+            let kept = query.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            query.truncate(kept);
+        }
+        KeyCode::Char(c) if !ctrl && !alt => query.push(c),
+        _ => return false,
+    }
+    true
+}
+
 /// The most people the list for `@` shows.
 pub const MENTION_ROWS: usize = 5;
 
@@ -613,6 +665,7 @@ impl Ui {
             writing: Writing::default(),
             mention: None,
             mention_hidden: None,
+            new_chat: None,
             notice: None,
             clipboard: None,
             pending: Vec::new(),
@@ -740,6 +793,44 @@ impl Ui {
             Event::SignedOut(why) => {
                 self.error = Some(format!("Signed out ({why}). Quit and run `comrade login`."))
             }
+            Event::People {
+                query,
+                people,
+                complete,
+                error,
+            } => {
+                let Some(new_chat) = self.new_chat.as_mut().filter(|n| n.query == query) else {
+                    return;
+                };
+                // The one chosen stays chosen as more people arrive.
+                let chosen = new_chat
+                    .list
+                    .selected()
+                    .and_then(|i| new_chat.people.get(i))
+                    .map(|p| p.user_id.clone());
+                let at = chosen.and_then(|id| people.iter().position(|p| p.user_id == id));
+                new_chat
+                    .list
+                    .select((!people.is_empty()).then_some(at.unwrap_or(0)));
+                new_chat.people = people;
+                new_chat.complete = complete;
+                new_chat.error = error;
+            }
+            Event::ChatStarted(Ok(chat_id)) => {
+                if self.new_chat.take().is_some() {
+                    api.send(Command::FindPeople {
+                        query: String::new(),
+                    });
+                }
+                self.open_chat(chat_id, None, api);
+                self.focus = Focus::Compose;
+            }
+            Event::ChatStarted(Err(error)) => {
+                if let Some(new_chat) = &mut self.new_chat {
+                    new_chat.starting = false;
+                }
+                self.error = Some(format!("Couldn't start the chat: {error}"));
+            }
             Event::Error(message) => self.error = Some(message),
         }
     }
@@ -780,6 +871,13 @@ impl Ui {
                 self.compose
                     .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
                 self.update_mention();
+            }
+            Input::Paste(text) if self.focus == Focus::People => {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some(new_chat) = &mut self.new_chat {
+                    new_chat.query.push_str(&line);
+                }
+                self.people_changed(api);
             }
             Input::Paste(text) if self.focus == Focus::Search => {
                 let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -839,6 +937,13 @@ impl Ui {
                 let action = if up { Action::LinkUp } else { Action::LinkDown };
                 self.links_action(action, api);
             }
+        } else if over(self.areas.people) {
+            let action = if up {
+                Action::ResultUp
+            } else {
+                Action::ResultDown
+            };
+            self.people_action(action, api);
         } else if over(self.areas.chats) {
             self.chat_list_action(if up { Action::Up } else { Action::Down }, api);
         } else if over(self.areas.search) {
@@ -882,7 +987,15 @@ impl Ui {
             }
             return;
         }
-        if over(areas.chats) {
+        if over(areas.people) {
+            if let (Some(index), Some(new_chat)) = (
+                areas.people_list.and_then(|l| l.index_at(at)),
+                &mut self.new_chat,
+            ) {
+                new_chat.list.select(Some(index));
+            }
+            self.focus = Focus::People;
+        } else if over(areas.chats) {
             match areas.chat_list.and_then(|l| l.index_at(at)) {
                 Some(index) => {
                     self.list.select(Some(index));
@@ -945,7 +1058,7 @@ impl Ui {
         }
         let context = match self.focus {
             Focus::Compose => Context::Compose,
-            Focus::Search => Context::Search,
+            Focus::Search | Focus::People => Context::Search,
             Focus::Links => Context::Links,
             Focus::React => Context::React,
             Focus::Chats | Focus::Messages => Context::Panes,
@@ -954,6 +1067,7 @@ impl Ui {
             match self.focus {
                 Focus::Compose => self.compose_typing(key),
                 Focus::Search => self.search_typing(key, api),
+                Focus::People => self.people_typing(key, api),
                 // 1 to 6: the quick reactions.
                 Focus::React => {
                     if let KeyCode::Char(digit @ '1'..='6') = key.code
@@ -979,6 +1093,7 @@ impl Ui {
                 Focus::Search => self.search_action(action, api),
                 Focus::Links => self.links_action(action, api),
                 Focus::React => self.pick_action(action, api),
+                Focus::People => self.people_action(action, api),
             },
         }
     }
@@ -1263,6 +1378,11 @@ impl Ui {
     fn pane_action(&mut self, action: Action, api: &Api) -> bool {
         match action {
             Action::Search => {
+                if self.new_chat.take().is_some() {
+                    api.send(Command::FindPeople {
+                        query: String::new(),
+                    });
+                }
                 self.search.get_or_insert_default();
                 self.focus = Focus::Search;
             }
@@ -1278,9 +1398,92 @@ impl Ui {
                     self.focus = Focus::Links;
                 }
             }
+            Action::NewChat => {
+                self.new_chat = Some(NewChat::default());
+                self.focus = Focus::People;
+            }
             _ => return false,
         }
         true
+    }
+
+    /// The people picker for a new chat.
+    fn people_action(&mut self, action: Action, api: &Api) {
+        let Some(new_chat) = &mut self.new_chat else {
+            return;
+        };
+        let count = new_chat.people.len();
+        let current = new_chat.list.selected().unwrap_or(0);
+        match action {
+            Action::ResultUp => new_chat.list.select(Some(current.saturating_sub(1))),
+            Action::ResultDown if count > 0 => {
+                new_chat.list.select(Some((current + 1).min(count - 1)))
+            }
+            // Tab: add the one chosen, and look for the next.
+            Action::SearchToMessages => {
+                let Some(person) = new_chat
+                    .list
+                    .selected()
+                    .and_then(|i| new_chat.people.get(i))
+                else {
+                    return;
+                };
+                if !new_chat.to.iter().any(|p| p.user_id == person.user_id) {
+                    new_chat.to.push(person.clone());
+                }
+                new_chat.query.clear();
+                self.people_changed(api);
+            }
+            Action::Show => {
+                let people = new_chat.people();
+                if people.is_empty() || new_chat.starting {
+                    return;
+                }
+                new_chat.starting = true;
+                api.send(Command::StartChat {
+                    people,
+                    topic: None,
+                });
+            }
+            Action::CloseSearch => {
+                self.new_chat = None;
+                self.focus = self.left_pane();
+                api.send(Command::FindPeople {
+                    query: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Typing a name; Backspace with none takes the last person added
+    /// away.
+    fn people_typing(&mut self, key: KeyEvent, api: &Api) {
+        let Some(new_chat) = &mut self.new_chat else {
+            return;
+        };
+        if key.code == KeyCode::Backspace && new_chat.query.is_empty() {
+            new_chat.to.pop();
+            return;
+        }
+        if edit_query(&mut new_chat.query, key) {
+            self.people_changed(api);
+        }
+    }
+
+    /// Look for people again; they come back as events.
+    fn people_changed(&mut self, api: &Api) {
+        let Some(new_chat) = &mut self.new_chat else {
+            return;
+        };
+        new_chat.people.clear();
+        new_chat.list.select(None);
+        new_chat.complete = false;
+        new_chat.error = None;
+        // An empty one stops the search.
+        api.send(Command::FindPeople {
+            query: new_chat.query.clone(),
+        });
     }
 
     fn links_action(&mut self, action: Action, api: &Api) {
@@ -1588,9 +1791,12 @@ impl Ui {
         }
     }
 
-    /// Where Esc goes from the right side: the search results if open.
+    /// Where Esc goes from the right side: the people picker or the
+    /// search results if open.
     fn left_pane(&self) -> Focus {
-        if self.search.is_some() {
+        if self.new_chat.is_some() {
+            Focus::People
+        } else if self.search.is_some() {
             Focus::Search
         } else {
             Focus::Chats
@@ -1625,27 +1831,13 @@ impl Ui {
         }
     }
 
-    /// Editing the query: letters, Backspace, Ctrl+U (clear) and Ctrl+W
-    /// (delete a word).
     fn search_typing(&mut self, key: KeyEvent, api: &Api) {
         let Some(search) = &mut self.search else {
             return;
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Backspace => {
-                search.query.pop();
-            }
-            KeyCode::Char('u') if ctrl => search.query.clear(),
-            KeyCode::Char('w') if ctrl => {
-                let kept = search.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                search.query.truncate(kept);
-            }
-            KeyCode::Char(c) if !ctrl && !alt => search.query.push(c),
-            _ => return,
+        if edit_query(&mut search.query, key) {
+            self.search_changed(api);
         }
-        self.search_changed(api);
     }
 
     /// Search again for the new query; results come back as an event.
@@ -1732,7 +1924,9 @@ impl Ui {
     /// The chat on screen while you're in its pane and the window has
     /// focus.
     fn looking_at(&self) -> Option<&str> {
-        if matches!(self.focus, Focus::Chats | Focus::Search) || !self.window_focused {
+        if matches!(self.focus, Focus::Chats | Focus::Search | Focus::People)
+            || !self.window_focused
+        {
             return None;
         }
         self.open.as_ref().map(|o| o.id.as_str())
@@ -2735,5 +2929,98 @@ mod tests {
 
         open(&mut ui, &api, 1);
         assert_eq!(ui.writing.pictures, [picture]);
+    }
+
+    #[tokio::test]
+    async fn starting_a_chat() {
+        let (api, mut sent) = Api::detached();
+        let mut terminal = terminal();
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let find = |query: &str| Command::FindPeople {
+            query: query.into(),
+        };
+        let found = |query: &str, people: Vec<Person>, complete| Event::People {
+            query: query.into(),
+            people,
+            complete,
+            error: None,
+        };
+        let (robin, megan) = (person("u1", "Robin Kline"), person("u2", "Megan Bowen"));
+
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        ui.list.select(Some(0));
+        ui.on_key(key('n'), &api);
+        assert_eq!(ui.focus, Focus::People);
+        assert!(screen_of(&mut terminal, &mut ui).contains("Type a name to find someone."));
+        for c in "meg".chars() {
+            ui.on_key(key(c), &api);
+        }
+        for query in ["m", "me", "meg"] {
+            assert_eq!(sent.try_recv().unwrap(), find(query));
+        }
+        assert!(screen_of(&mut terminal, &mut ui).contains("Searching…"));
+
+        // Those comrade knows, then the organization's; old ones are dropped.
+        ui.on_event(found("me", vec![robin.clone()], true), &api);
+        assert!(ui.new_chat.as_ref().unwrap().people.is_empty());
+        ui.on_event(found("meg", vec![megan.clone()], false), &api);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains("Megan Bowen") && shown.contains("Searching…"),
+            "{shown}"
+        );
+        ui.on_event(found("meg", vec![megan.clone()], true), &api);
+        assert!(!screen_of(&mut terminal, &mut ui).contains("Searching…"));
+
+        // Tab adds her, and looks for the next.
+        ui.on_key(KeyEvent::from(KeyCode::Tab), &api);
+        assert_eq!(sent.try_recv().unwrap(), find(""));
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(shown.contains("To: Megan Bowen"), "{shown}");
+        ui.on_key(key('r'), &api);
+        assert_eq!(sent.try_recv().unwrap(), find("r"));
+        ui.on_event(found("r", vec![robin.clone()], true), &api);
+
+        // Enter starts it with both; once.
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        let start = Command::StartChat {
+            people: vec![megan.clone(), robin.clone()],
+            topic: None,
+        };
+        assert_eq!(sent.try_recv().unwrap(), start);
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert!(sent.try_recv().is_err());
+        ui.on_event(Event::ChatStarted(Err("Forbidden".into())), &api);
+        assert_eq!(
+            ui.error.as_deref(),
+            Some("Couldn't start the chat: Forbidden")
+        );
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        assert_eq!(sent.try_recv().unwrap(), start);
+
+        // Started: it opens, to write in.
+        ui.on_event(Event::ChatStarted(Ok("new".into())), &api);
+        assert!(ui.new_chat.is_none());
+        assert_eq!(sent.try_recv().unwrap(), find(""));
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            Command::OpenChat {
+                chat_id: "new".into()
+            }
+        );
+        assert_eq!(ui.focus, Focus::Compose);
+
+        // Esc closes it; Backspace with no name typed takes the last
+        // person away.
+        ui.focus = Focus::Chats;
+        ui.on_key(key('n'), &api);
+        ui.on_key(key('k'), &api);
+        ui.on_event(found("k", vec![robin.clone()], true), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Tab), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Backspace), &api);
+        assert!(ui.new_chat.as_ref().unwrap().to.is_empty());
+        ui.on_key(KeyEvent::from(KeyCode::Esc), &api);
+        assert_eq!((ui.new_chat.is_none(), ui.focus), (true, Focus::Chats));
     }
 }

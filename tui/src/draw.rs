@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
 
 use comrade_core::api::{
-    Message, QUICK_REACTIONS, Quoted, Reactions, SearchResult, SyncStatus, can_react_with,
+    Message, Person, QUICK_REACTIONS, Quoted, Reactions, SearchResult, SyncStatus, can_react_with,
 };
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
@@ -62,6 +62,9 @@ pub struct Areas {
     pub link_list: Option<ListArea>,
     /// The quick reactions under the messages, while you pick one.
     pub picker: Option<Picker>,
+    /// The people picker for a new chat, and the people in it.
+    pub people: Option<Rect>,
+    pub people_list: Option<ListArea>,
 }
 
 /// The quick reactions' line, and the columns of each.
@@ -272,6 +275,7 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
         match ui.focus {
             Focus::Chats => draw_chats(frame, main, ui),
             Focus::Search => draw_search(frame, main, ui),
+            Focus::People => draw_people(frame, main, ui),
             Focus::Messages | Focus::Compose | Focus::Links | Focus::React => {
                 draw_messages(frame, main, ui)
             }
@@ -281,7 +285,9 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
         let list_width = (main.width * 3 / 10).clamp(28, 44);
         let [left, right] =
             Layout::horizontal([Constraint::Length(list_width), Constraint::Fill(1)]).areas(main);
-        if ui.search.is_some() {
+        if ui.new_chat.is_some() {
+            draw_people(frame, left, ui);
+        } else if ui.search.is_some() {
             draw_search(frame, left, ui);
         } else {
             draw_chats(frame, left, ui);
@@ -437,17 +443,7 @@ fn draw_search(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     ui.areas.search_input = Some(input);
     let width = usize::from(inner.width);
     // Show the end of a long query, where you're typing.
-    let room = width.saturating_sub(3);
-    let query: String = {
-        let chars: Vec<char> = search.query.chars().collect();
-        let mut used = 0;
-        let mut start = chars.len();
-        while start > 0 && used + chars[start - 1].width().unwrap_or(0) <= room {
-            start -= 1;
-            used += chars[start].width().unwrap_or(0);
-        }
-        chars[start..].iter().collect()
-    };
+    let query = tail(&search.query, width.saturating_sub(3));
     let cursor = if focused {
         Span::styled("▏", Style::new().fg(ACCENT))
     } else {
@@ -1607,6 +1603,7 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (first(panes, Action::Open), "open"),
             (first(panes, Action::MarkUnread), "unread"),
             (first(panes, Action::Search), "search"),
+            (first(panes, Action::NewChat), "new chat"),
             (first(panes, Action::Quit), "quit"),
         ],
         Focus::Messages => vec![
@@ -1641,6 +1638,15 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (keys.pair(links, Action::LinkUp, Action::LinkDown), "move"),
             (first(links, Action::Follow), "open"),
             (first(links, Action::CloseLinks), "close"),
+        ],
+        Focus::People => vec![
+            (
+                keys.pair(search, Action::ResultUp, Action::ResultDown),
+                "move",
+            ),
+            (first(search, Action::SearchToMessages), "add"),
+            (first(search, Action::Show), "start chat"),
+            (first(search, Action::CloseSearch), "close"),
         ],
         Focus::React => vec![
             (Some("1-6".to_owned()), "react"),
@@ -1733,6 +1739,165 @@ fn link_item(item: &LinkItem, width: usize, today: Date) -> ListItem<'static> {
         Span::raw(" ".repeat(width.saturating_sub(used))),
         Span::styled(right, Style::new().dim()),
     ]))
+}
+
+// ---------------------------------------------------------------- new chat
+
+/// Finding people for a new chat, in the chat list's place: those added
+/// ("To:"), the name being typed, and the people found.
+fn draw_people(frame: &mut Frame, area: Rect, ui: &mut Ui) {
+    ui.areas.people = Some(area);
+    let focused = ui.focus == Focus::People;
+    let block = pane("New chat", focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let start = ui
+        .keys
+        .first(Context::Search, Action::Show)
+        .map(|k| k.label(true));
+    let Some(new_chat) = &mut ui.new_chat else {
+        return;
+    };
+    let width = usize::from(inner.width);
+    let to: Vec<Line> = if new_chat.to.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<&str> = new_chat.to.iter().map(|p| p.name.as_str()).collect();
+        wrap(&format!("To: {}", names.join(", ")), width)
+            .into_iter()
+            .take(3)
+            .enumerate()
+            .map(
+                |(i, line)| match line.strip_prefix("To: ").filter(|_| i == 0) {
+                    Some(rest) => Line::from(vec![
+                        Span::styled("To: ", Style::new().dim()),
+                        Span::styled(rest.to_owned(), Style::new().bold()),
+                    ]),
+                    None => Line::from(Span::styled(line, Style::new().bold())),
+                },
+            )
+            .collect()
+    };
+    let to_height = u16::try_from(to.len()).unwrap_or(0);
+    let [to_area, input, _, list_area] = Layout::vertical([
+        Constraint::Length(to_height),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(to), to_area);
+    let cursor = if focused {
+        Span::styled("▏", Style::new().fg(ACCENT))
+    } else {
+        Span::raw("")
+    };
+    let query = tail(&new_chat.query, width.saturating_sub(3));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("> ", Style::new().fg(ACCENT)),
+            Span::raw(query),
+            cursor,
+        ])),
+        input,
+    );
+    let searching = new_chat.query.trim().is_empty();
+    let message = if new_chat.starting {
+        Some(("Starting the chat…".to_owned(), Style::new().dim()))
+    } else if searching && new_chat.to.is_empty() {
+        Some((
+            "Type a name to find someone.".to_owned(),
+            Style::new().dim(),
+        ))
+    } else if searching {
+        let start = start.map_or(String::new(), |k| {
+            format!(", or press {k} to start the chat")
+        });
+        Some((
+            format!("Type another name to add someone{start}."),
+            Style::new().dim(),
+        ))
+    } else if let Some(error) = &new_chat.error {
+        Some((
+            format!("Couldn't search your organization: {error}"),
+            Style::new().fg(Color::Red),
+        ))
+    } else if !new_chat.complete {
+        Some(("Searching…".to_owned(), Style::new().dim()))
+    } else if new_chat.people.is_empty() {
+        Some(("Nobody by that name.".to_owned(), Style::new().dim()))
+    } else {
+        None
+    };
+    // The people found so far, with a line under them while there's more
+    // to say.
+    let list_area = match &message {
+        Some((text, style)) => {
+            let rows = if new_chat.people.is_empty() || searching {
+                list_area.height
+            } else {
+                1
+            };
+            let [list, below] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(rows)]).areas(list_area);
+            frame.render_widget(
+                Paragraph::new(Span::styled(text.clone(), *style)).wrap(Wrap { trim: true }),
+                below,
+            );
+            list
+        }
+        None => list_area,
+    };
+    if searching || new_chat.people.is_empty() {
+        return;
+    }
+    let items: Vec<ListItem> = new_chat
+        .people
+        .iter()
+        .map(|p| person_item(p, width))
+        .collect();
+    let highlight = if focused {
+        Style::new().bg(Color::DarkGray)
+    } else {
+        Style::new().bg(Color::Indexed(236))
+    };
+    let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(highlight),
+        list_area,
+        &mut new_chat.list,
+    );
+    ui.areas.people_list = Some(ListArea {
+        area: list_area,
+        offset: new_chat.list.offset(),
+        heights,
+    });
+}
+
+/// "Megan Bowen  megan@contoso.com"
+fn person_item(person: &Person, width: usize) -> ListItem<'static> {
+    let name = fit(&person.name, width);
+    let mut spans = vec![Span::raw(name.clone())];
+    let room = width.saturating_sub(name.width() + 2);
+    if let Some(email) = person.email.as_deref().filter(|_| room > 4) {
+        spans.push(Span::styled(
+            format!("  {}", fit(email, room)),
+            Style::new().dim(),
+        ));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+/// The end of `s` that fits in `width` columns: where you're typing.
+fn tail(s: &str, width: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut used = 0;
+    let mut start = chars.len();
+    while start > 0 && used + chars[start - 1].width().unwrap_or(0) <= width {
+        start -= 1;
+        used += chars[start].width().unwrap_or(0);
+    }
+    chars[start..].iter().collect()
 }
 
 fn draw_approval(frame: &mut Frame, area: Rect, url: &str) {
@@ -2781,17 +2946,22 @@ mod tests {
         let keys = Keymap::default();
         assert_eq!(
             status_hints(&keys, Focus::Chats),
-            "↑↓ move  ⏎ open  u unread  / search  q quit "
+            "↑↓ move  ⏎ open  u unread  / search  n new chat  q quit "
         );
         assert_eq!(
             status_hints(&keys, Focus::Compose),
             "PgUp/PgDn scroll  Ctrl+V image  Tab messages  Ctrl+C quit "
+        );
+        assert_eq!(
+            status_hints(&keys, Focus::People),
+            "↑↓ move  Tab add  ⏎ start chat  Esc close "
         );
         let mut bindings = KeyBindings::default();
         let list = |keys: &[&str]| KeyList(keys.iter().map(|k| k.to_string()).collect());
         bindings.main.insert("quit".into(), list(&["x", "ctrl+q"]));
         bindings.main.insert("up".into(), list(&["w"]));
         bindings.main.insert("find".into(), list(&[]));
+        bindings.main.insert("new_chat".into(), list(&[]));
         let keys = Keymap::new(&bindings).unwrap();
         assert_eq!(
             status_hints(&keys, Focus::Chats),

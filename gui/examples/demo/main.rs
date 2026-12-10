@@ -1,7 +1,7 @@
 //! The window on generated chats, offline: nothing reaches Teams, so
 //! sending and editing fail (and the message goes back in the compose box),
-//! as does deleting; and your own comrade setup, sign-in and cache aren't
-//! touched.
+//! as do deleting and starting chats; and your own comrade setup, sign-in
+//! and cache aren't touched.
 //!
 //!     cargo run -p comrade-gui --example demo
 

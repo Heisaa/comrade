@@ -28,6 +28,8 @@ const PAGE: u32 = 50;
 const SEARCH_LIMIT: u32 = 200;
 /// Messages shown above a search hit.
 const SEARCH_CONTEXT: u32 = 5;
+/// How long typing a name has to pause before Graph is asked.
+const PEOPLE_PAUSE: Duration = Duration::from_millis(300);
 /// The most characters of a quoted message's text kept for its preview,
 /// when comrade takes it from the message itself.
 const QUOTE_PREVIEW: usize = 300;
@@ -102,6 +104,18 @@ pub enum Command {
     Delete { chat_id: String, message_id: String },
     /// Bring back one of your messages you deleted.
     Undelete { chat_id: String, message_id: String },
+    /// Find people to chat with or mention: those comrade knows at once,
+    /// then your organization's too, in [`Event::People`]. Send it as the
+    /// query changes; an empty one stops.
+    FindPeople { query: String },
+    /// Start a chat with these people (one-on-one with one, a group chat
+    /// with more), or find the one-on-one chat you have. Answered with
+    /// [`Event::ChatStarted`].
+    StartChat {
+        people: Vec<Person>,
+        /// A group chat's name.
+        topic: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,11 +153,24 @@ pub enum Event {
     /// The sign-in is gone (revoked, expired, or signed out elsewhere):
     /// nothing reaches Graph until you sign in again. Says why.
     SignedOut(String),
+    /// People matching the query of a [`Command::FindPeople`]: those
+    /// comrade knows first, then others in your organization. `complete`
+    /// once the organization was searched too (or couldn't be, `error`).
+    People {
+        query: String,
+        people: Vec<Person>,
+        complete: bool,
+        error: Option<String>,
+    },
+    /// The chat a [`Command::StartChat`] started (or found), to open it;
+    /// or why it couldn't.
+    ChatStarted(std::result::Result<String, String>),
     /// Something failed that you should know about.
     Error(String),
 }
 
-/// Someone in your organization: a chat's member, someone to mention.
+/// Someone in your organization: a chat's member, a mention, someone to
+/// start a chat with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     /// Their Entra user ID.
@@ -389,6 +416,7 @@ impl Api {
             sending: false,
             images: options.images_dir.clone(),
             image_fetches: Arc::new(tokio::sync::Semaphore::new(4)),
+            people: None,
             #[cfg(test)]
             opened: hooks.opened,
         };
@@ -452,6 +480,8 @@ struct Core {
     images: PathBuf,
     /// Images downloaded at once for showing in messages.
     image_fetches: Arc<tokio::sync::Semaphore>,
+    /// The people search under way: its query, and who the cache found.
+    people: Option<(String, Vec<Person>)>,
     /// Tests get what `Command::Open` would open here instead.
     #[cfg(test)]
     opened: Option<mpsc::UnboundedSender<open::Opening>>,
@@ -553,6 +583,16 @@ enum Done {
         undo: bool,
         result: Result<()>,
     },
+    /// Time to ask Graph for people matching `query`, if it's still the
+    /// one being typed.
+    PeopleDue {
+        query: String,
+    },
+    PeopleFound {
+        query: String,
+        result: Result<Vec<Person>>,
+    },
+    ChatStarted(Result<String>),
 }
 
 impl Core {
@@ -706,6 +746,15 @@ impl Core {
                 chat_id,
                 message_id,
             } => self.delete(chat_id, message_id, true),
+            Command::FindPeople { query } => self.find_people(query).await,
+            Command::StartChat { people, topic } => {
+                let (graph, store, me, done) = self.task_parts();
+                tokio::spawn(async move {
+                    let result =
+                        sync::start_chat(&graph, &store, &me, &people, topic.as_deref()).await;
+                    let _ = done.send(Done::ChatStarted(result));
+                });
+            }
             Command::React {
                 chat_id,
                 message_id,
@@ -966,6 +1015,58 @@ impl Core {
                     self.report(&e);
                 }
             },
+            Done::PeopleDue { query } => {
+                if self.people.as_ref().is_none_or(|(q, _)| *q != query) {
+                    return;
+                }
+                let (graph, _, me, done) = self.task_parts();
+                tokio::spawn(async move {
+                    let result = sync::find_people(&graph, &me, &query).await;
+                    let _ = done.send(Done::PeopleFound { query, result });
+                });
+            }
+            Done::PeopleFound { query, result } => {
+                let Some((current, known)) = &self.people else {
+                    return;
+                };
+                if *current != query {
+                    return;
+                }
+                let mut people = known.clone();
+                let error = match result {
+                    Ok(found) => {
+                        for person in found {
+                            if !people.iter().any(|p| p.user_id == person.user_id) {
+                                people.push(person);
+                            }
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!("searching your organization failed: {e}");
+                        self.report(&e);
+                        Some(e.to_string())
+                    }
+                };
+                self.emit(Event::People {
+                    query,
+                    people,
+                    complete: true,
+                    error,
+                });
+            }
+            Done::ChatStarted(result) => match result {
+                Ok(chat_id) => {
+                    self.emit_chats().await;
+                    self.fetch(chat_id.clone(), true);
+                    self.emit(Event::ChatStarted(Ok(chat_id)));
+                }
+                Err(e) => {
+                    tracing::warn!("starting a chat failed: {e}");
+                    self.report(&e);
+                    self.emit(Event::ChatStarted(Err(e.to_string())));
+                }
+            },
         }
     }
 
@@ -1088,6 +1189,46 @@ impl Core {
                 result,
             });
         });
+    }
+
+    /// People the cache knows at once; Graph is asked once typing pauses.
+    async fn find_people(&mut self, query: String) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.people = None;
+            return;
+        }
+        let (q, me) = (trimmed.clone(), self.me.clone());
+        let known: Vec<Person> = self
+            .store
+            .call(move |c| store::find_users(c, &q, &me, sync::FIND_PEOPLE as usize))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| {
+                Some(Person {
+                    name: m.display_name?,
+                    user_id: m.user_id,
+                    email: m.email,
+                })
+            })
+            .collect();
+        // Graph's search needs two letters.
+        let ask_graph = trimmed.chars().count() >= 2;
+        self.people = Some((query.clone(), known.clone()));
+        self.emit(Event::People {
+            query: query.clone(),
+            people: known,
+            complete: !ask_graph,
+            error: None,
+        });
+        if ask_graph {
+            let done = self.done_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(PEOPLE_PAUSE).await;
+                let _ = done.send(Done::PeopleDue { query });
+            });
+        }
     }
 
     // ------------------------------------------------------------ open chat
@@ -2713,6 +2854,179 @@ mod tests {
         });
         next(&mut events, "back", |e| {
             matches!(e, Event::Messages(m) if text_of_mine(m) == ("new Robin Kline".into(), false))
+        })
+        .await;
+        api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finds_people_and_starts_chats() {
+        const NEW: &str = "19:new_chat@unq.gbl.spaces";
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            if path.starts_with("/v1.0/me/chats?") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else if path.starts_with("/v1.0/users?") {
+                assert_eq!(req.header("ConsistencyLevel"), Some("eventual"));
+                Reply::json(
+                    200,
+                    &serde_json::json!({"value": [
+                        {"id": "u-robin", "displayName": "Robin Kline"},
+                        {"id": "u-robert", "displayName": "Robert Directory", "mail": "robert@example.com"},
+                        {"id": ME, "displayName": "Megan Bowen"},
+                        {"id": "u-noname", "displayName": null},
+                    ]})
+                    .to_string(),
+                )
+            } else if req.method == "POST" && path == "/v1.0/chats" {
+                Reply::json(201, &format!(r#"{{"id":"{NEW}","chatType":"oneOnOne"}}"#))
+            } else if path == format!("/v1.0/chats/{NEW}/members") {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"value": [
+                        {"id": "m1", "displayName": "Megan Bowen", "userId": ME},
+                        {"id": "m2", "displayName": "Robert Directory", "userId": "u-robert"},
+                    ]})
+                    .to_string(),
+                )
+            } else if path.contains("/messages?") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .call(|c| {
+                store::upsert_chat(c, &group_chat_row())?;
+                store::set_members(
+                    c,
+                    GROUP,
+                    &[
+                        store::MemberRow {
+                            user_id: ME.into(),
+                            display_name: Some("Megan Bowen".into()),
+                            email: None,
+                        },
+                        store::MemberRow {
+                            user_id: "u-robin".into(),
+                            display_name: Some("Robin Kline".into()),
+                            email: Some("robin@example.com".into()),
+                        },
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+            },
+        );
+        let names =
+            |people: &[Person]| -> Vec<String> { people.iter().map(|p| p.name.clone()).collect() };
+        api.send(Command::FindPeople {
+            query: "rob".into(),
+        });
+        let Event::People {
+            people, complete, ..
+        } = next(&mut events, "known", |e| matches!(e, Event::People { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (names(&people), complete),
+            (vec!["Robin Kline".to_owned()], false)
+        );
+        let Event::People {
+            people,
+            complete,
+            error,
+            ..
+        } = next(&mut events, "found", |e| matches!(e, Event::People { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (names(&people), complete, error),
+            (
+                vec!["Robin Kline".to_owned(), "Robert Directory".to_owned()],
+                true,
+                None
+            )
+        );
+        // Typing on: the old query's answer is dropped, and one letter
+        // isn't enough for Graph.
+        let before = server.requests().len();
+        api.send(Command::FindPeople { query: "m".into() });
+        let Event::People {
+            people, complete, ..
+        } = next(&mut events, "one letter", |e| {
+            matches!(e, Event::People { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert!(people.is_empty() && complete, "not you: {people:?}");
+        tokio::time::sleep(PEOPLE_PAUSE * 2).await;
+        assert!(
+            !server.requests()[before..]
+                .iter()
+                .any(|r| r.path.starts_with("/v1.0/users")),
+        );
+
+        api.send(Command::StartChat {
+            people: vec![Person {
+                user_id: "u-robert".into(),
+                name: "Robert Directory".into(),
+                email: None,
+            }],
+            topic: Some("ignored for two".into()),
+        });
+        let Event::ChatStarted(started) = next(&mut events, "started", |e| {
+            matches!(e, Event::ChatStarted(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(started.as_deref(), Ok(NEW));
+        let post = server
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path == "/v1.0/chats")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        assert_eq!(body["chatType"], "oneOnOne");
+        assert!(body.get("topic").is_none());
+        let binds: Vec<&str> = body["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["user@odata.bind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                format!("https://graph.microsoft.com/v1.0/users('{ME}')"),
+                "https://graph.microsoft.com/v1.0/users('u-robert')".to_owned()
+            ]
+        );
+        assert_eq!(body["members"][0]["roles"][0], "owner");
+        next(&mut events, "chat listed", |e| {
+            matches!(e, Event::Chats(chats)
+                if chats.iter().any(|c| c.id == NEW && c.title == "Robert Directory"))
         })
         .await;
         api.shutdown().await;
