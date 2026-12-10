@@ -84,6 +84,8 @@ pub enum Command {
         quote: Option<String>,
         /// People the text mentions, each written `@` and their name.
         mentions: Vec<Person>,
+        /// Images under the text.
+        pictures: Vec<Picture>,
     },
 }
 
@@ -134,6 +136,25 @@ pub struct Person {
     /// Their display name. A mention of them is written `@` and this.
     pub name: String,
     pub email: Option<String>,
+}
+
+/// An image to send with a message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// A PNG, JPEG or GIF file, at most [`sync::MAX_PICTURE`] bytes.
+    pub bytes: Vec<u8>,
+    /// Width and height in pixels, if known: Teams shows it that size, or
+    /// smaller.
+    pub size: Option<(u32, u32)>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Picture")
+            .field("bytes", &self.bytes.len())
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +443,7 @@ struct Outgoing {
     text: String,
     quote: Option<String>,
     mentions: Vec<Person>,
+    pictures: Vec<Picture>,
 }
 
 /// Results of background work.
@@ -582,6 +604,7 @@ impl Core {
                 local_id,
                 quote,
                 mentions,
+                pictures,
             } => {
                 self.outbox.push_back(Outgoing {
                     local_id,
@@ -589,6 +612,7 @@ impl Core {
                     text,
                     quote,
                     mentions,
+                    pictures,
                 });
                 self.send_next();
             }
@@ -908,6 +932,7 @@ impl Core {
             text,
             quote,
             mentions,
+            pictures,
         }) = self.outbox.pop_front()
         else {
             return;
@@ -915,9 +940,12 @@ impl Core {
         self.sending = true;
         let (graph, store, _, done) = self.task_parts();
         tokio::spawn(async move {
-            let message = sync::new_message(&text, &mentions);
-            let result =
-                sync::send_message(&graph, &store, &chat_id, &message, quote.as_deref()).await;
+            let result = match sync::new_message(&text, &mentions, &pictures) {
+                Ok(message) => {
+                    sync::send_message(&graph, &store, &chat_id, &message, quote.as_deref()).await
+                }
+                Err(e) => Err(e),
+            };
             let _ = done.send(Done::Sent {
                 local_id,
                 chat_id,
@@ -2291,6 +2319,7 @@ mod tests {
                 local_id,
                 quote,
                 mentions: Vec::new(),
+                pictures: Vec::new(),
             });
         }
         let mut sent = Vec::new();

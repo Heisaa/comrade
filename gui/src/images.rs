@@ -2,6 +2,8 @@
 //! decoded and scaled down to the size they're shown at, off the UI
 //! thread, and kept decoded only while there's room: the ones seen longest
 //! ago are let go first, and decoded again if they come back on screen.
+//!
+//! And pictures you attach to a message: checked here, before they're sent.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -9,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use comrade_core::api::{Command, CommandSender};
+use comrade_core::api::{Command, CommandSender, Picture};
+use comrade_core::sync::MAX_PICTURE;
 use gpui::{Context, RenderImage};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
@@ -307,6 +310,73 @@ fn animation<'a>(
     (frames.len() > 1).then_some(frames)
 }
 
+/// A picture to send with the next message, and its thumbnail.
+#[derive(Clone)]
+pub struct Attached {
+    pub picture: Picture,
+    pub thumbnail: Arc<gpui::Image>,
+}
+
+/// `bytes` as a picture to send: a PNG, JPEG or GIF no bigger than Teams
+/// takes, or why not. `name` says which in the error: "photo.webp", "The
+/// pasted image".
+pub fn attach(bytes: Vec<u8>, name: &str) -> Result<Attached, String> {
+    if bytes.len() > MAX_PICTURE {
+        return Err(too_big(name, bytes.len() as u64));
+    }
+    let (format, thumbnail) = match image::guess_format(&bytes) {
+        Ok(ImageFormat::Png) => (ImageFormat::Png, gpui::ImageFormat::Png),
+        Ok(ImageFormat::Jpeg) => (ImageFormat::Jpeg, gpui::ImageFormat::Jpeg),
+        Ok(ImageFormat::Gif) => (ImageFormat::Gif, gpui::ImageFormat::Gif),
+        Ok(other) => {
+            let kind = other
+                .extensions_str()
+                .first()
+                .map_or_else(|| format!("{other:?}"), |e| e.to_ascii_uppercase());
+            return Err(format!(
+                "{name} is a {kind} image; Teams takes PNG, JPEG and GIF pictures."
+            ));
+        }
+        Err(_) => {
+            return Err(format!(
+                "{name} isn't a picture; Teams takes PNG, JPEG and GIF pictures."
+            ));
+        }
+    };
+    let size = image::ImageReader::with_format(Cursor::new(&bytes), format)
+        .into_dimensions()
+        .map_err(|e| format!("{name} couldn't be read: {e}"))?;
+    Ok(Attached {
+        thumbnail: Arc::new(gpui::Image::from_bytes(thumbnail, bytes.clone())),
+        picture: Picture {
+            bytes,
+            size: Some(size),
+        },
+    })
+}
+
+/// The picture in the file at `path`, as [`attach`] takes it.
+pub fn attach_file(path: &Path) -> Result<Attached, String> {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let couldnt = |e: std::io::Error| format!("Couldn't read {name}: {e}");
+    let len = std::fs::metadata(path).map_err(couldnt)?.len();
+    if len > MAX_PICTURE as u64 {
+        return Err(too_big(&name, len));
+    }
+    attach(std::fs::read(path).map_err(couldnt)?, &name)
+}
+
+fn too_big(name: &str, len: u64) -> String {
+    format!(
+        "{name} is {:.1} MB; Teams takes pictures up to {} MB.",
+        len as f64 / (1024.0 * 1024.0),
+        MAX_PICTURE >> 20
+    )
+}
+
 fn bgra(mut image: RgbaImage) -> RgbaImage {
     for pixel in image.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -375,5 +445,64 @@ mod tests {
         let why = decode(&path, (10, 10)).err().unwrap();
         assert!(why.starts_with("couldn't read"), "{why}");
         assert!(decode(&dir.path().join("gone.png"), (10, 10)).is_err());
+    }
+
+    fn encoded(format: ImageFormat, size: (u32, u32)) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(size.0, size.1))
+            .write_to(&mut Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn attaches_pictures_teams_takes() {
+        for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif] {
+            let bytes = encoded(format, (30, 20));
+            let attached = attach(bytes.clone(), "shot").unwrap();
+            assert_eq!(attached.picture.size, Some((30, 20)), "{format:?}");
+            assert_eq!(attached.picture.bytes, bytes);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, encoded(ImageFormat::Png, (4, 3))).unwrap();
+        assert_eq!(attach_file(&path).unwrap().picture.size, Some((4, 3)));
+    }
+
+    #[test]
+    fn says_why_a_picture_cant_go() {
+        let error = |bytes, name| attach(bytes, name).err().unwrap();
+        assert_eq!(
+            error(encoded(ImageFormat::Bmp, (2, 2)), "old.bmp"),
+            "old.bmp is a BMP image; Teams takes PNG, JPEG and GIF pictures."
+        );
+        assert_eq!(
+            error(b"%PDF-1.7".to_vec(), "The pasted image"),
+            "The pasted image isn't a picture; Teams takes PNG, JPEG and GIF pictures."
+        );
+        let mut huge = encoded(ImageFormat::Png, (2, 2));
+        huge.resize(MAX_PICTURE + 300_000, 0);
+        assert_eq!(
+            error(huge, "big.png"),
+            "big.png is 4.3 MB; Teams takes pictures up to 4 MB."
+        );
+        // A file too big isn't read at all.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.png");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_PICTURE as u64 + 1)
+            .unwrap();
+        assert!(
+            attach_file(&path)
+                .err()
+                .unwrap()
+                .starts_with("big.png is 4.0 MB")
+        );
+        let gone = attach_file(&dir.path().join("gone.png")).err().unwrap();
+        assert!(gone.starts_with("Couldn't read gone.png"), "{gone}");
+        // Cut short: the header says PNG, but there's no size.
+        let cut = encoded(ImageFormat::Png, (2, 2))[..10].to_vec();
+        assert!(error(cut, "cut.png").starts_with("cut.png couldn't be read"));
     }
 }

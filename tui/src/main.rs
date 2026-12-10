@@ -1,6 +1,7 @@
 //! `comrade`: the terminal client. With no command it opens the chat view;
 //! the commands set it up, sign in and test things.
 
+mod clipboard;
 mod draw;
 mod images;
 mod keys;

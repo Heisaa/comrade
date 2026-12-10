@@ -8,7 +8,7 @@ Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
 mark unread, key bindings, links and an Arch package (M4). The desktop
 window (M5) is in progress: see [Desktop window](#desktop-window). Both
-write @mentions.
+write @mentions and send pictures.
 
 ## Try it
 
@@ -63,6 +63,7 @@ write @mentions.
    | / | Search | Search | |
    | o | Links, files and images in the open chat | Same | |
    | e / + | | React: pick a message | |
+   | Ctrl+V | | | Attach the image on the clipboard |
    | Tab | Write | Write | Scroll with j/k |
    | Esc / ← / h | | Back to the chat list | Back to the chat list (Esc) |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
@@ -107,6 +108,12 @@ write @mentions.
    Enter writes their name. Only names written this way, and still whole
    when you send, mention anyone.
 
+   Ctrl+V in the compose box attaches the image on the clipboard. It's read
+   with `wl-paste` on Wayland or `xclip` on X, so it doesn't work over SSH.
+   PNG, JPEG and GIF images go as they are, others as PNG, and ones over
+   Teams' 4 MB as JPEG. Attached images are listed above the box; Backspace
+   in an empty box drops the last one. A message can be just images.
+
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
    prefix, and results come newest first. ↑↓ choose a result, Enter shows it
@@ -146,7 +153,7 @@ The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
 copying text, the compose box, replying to a message with a quote,
-mentions, marking chats read and unread, key bindings, desktop
+mentions, pictures, marking chats read and unread, key bindings, desktop
 notifications and the status line work; search and the list of links and
 images don't yet.
 
@@ -154,6 +161,7 @@ images don't yet.
 | --- | --- |
 | Enter / Shift+Enter | send / new line |
 | Esc | stop replying |
+| Ctrl+V | paste text, or attach the image on the clipboard |
 | Alt+↓ / Alt+↑, Ctrl+PgDn / Ctrl+PgUp | next / previous chat |
 | Ctrl+U | mark the open chat unread (or read again) |
 | Ctrl+R, F5 | refresh |
@@ -174,6 +182,11 @@ Type `@` and the start of a name to mention someone: the chat's members who
 match are listed above the compose box. ↑↓ choose, and Enter, Tab or a
 click writes their name. Only names written this way, and still whole when
 you send, mention anyone.
+
+To send pictures, paste one (Ctrl+V), drop image files on the chat, or click
++ in the compose box to pick files. They wait above the box as thumbnails, ×
+takes one off, and a message can be just pictures. Teams takes PNG, JPEG and
+GIF, at most 4 MB each.
 
 Reactions sit under their message, each emoji with how many used it; point
 at one to see who. Yours are on a light wash of the accent colour, and
@@ -239,7 +252,8 @@ in [Try it](#try-it), and Tailscale as in [Live updates](#live-updates).
 Optional packages: `tailscale` for live updates, a Secret Service such as
 `gnome-keyring` or `keepassxc` to keep the sign-in in a keyring, a
 notification daemon (`mako`, `dunst`, or your desktop's own) for desktop
-notifications, and `xdg-utils` to open images from messages.
+notifications, `xdg-utils` to open images from messages, and
+`wl-clipboard` (Wayland) or `xclip` (X) to paste images into messages.
 
 ## Keys
 
@@ -275,6 +289,7 @@ back = ["esc", "shift+tab"]
 messages = ["tab"]
 scroll_up = ["pageup"]
 scroll_down = ["pagedown"]
+paste_image = ["ctrl+v"]             # attach the image on the clipboard
 
 [keys.search]           # while typing a search
 up = ["up", "ctrl+p"]

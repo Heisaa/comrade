@@ -426,6 +426,7 @@ mod tests {
                 content: "<p>hi</p>".into(),
             },
             mentions: Vec::new(),
+            hosted_contents: Vec::new(),
         };
         let err = graph
             .send_message("19:a@thread.v2", &message, None)

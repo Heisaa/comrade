@@ -18,7 +18,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
 - Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), mentioning `@everyone`, replying to a specific message in the terminal (the desktop window does)
-- Saving attachments to disk; uploading files; animated GIFs in the terminal
+- Saving attachments to disk; sending files other than images; animated GIFs in the terminal
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
 
@@ -171,7 +171,7 @@ v1 needs these Graph v1.0 calls, all under `https://graph.microsoft.com/v1.0`. C
 | Renew | `PATCH /subscriptions/{id}` | `Chat.ReadWrite` | New `expirationDateTime` |
 | Find old subscriptions | `GET /subscriptions` | `Chat.ReadWrite` | Delete leftovers from earlier runs; a duplicate subscription gets `409 Conflict` |
 | Unsubscribe | `DELETE /subscriptions/{id}` | `Chat.ReadWrite` | On exit, before sleep, and when Tailscale goes down |
-| Send with mentions | `POST /chats/{id}/messages` | `ChatMessage.Send` | `<at id="0">Name</at>` in the body and a `mentions` entry per tag |
+| Send with mentions or images | `POST /chats/{id}/messages` | `ChatMessage.Send` | `<at id="0">Name</at>` in the body and a `mentions` entry per tag; images as `hostedContents` (base64, at most 4 MB each) that the body's `<img src="../hostedContents/1/$value">` points at |
 
 Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [list messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages), [send message](https://learn.microsoft.com/en-us/graph/api/chat-post-messages), [mark chat read](https://learn.microsoft.com/en-us/graph/api/chat-markchatreadforuser), [mark chat unread](https://learn.microsoft.com/en-us/graph/api/chat-markchatunreadforuser), [chat message notifications](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks).
 
@@ -399,7 +399,8 @@ Live updates were built before M2, since the subscription was the last open ques
 What a day with comrade instead of Teams would run into first, in both frontends.
 
 - [x] Writing @mentions: `@Name` in the text for a person in `mentions` becomes `<at id="n">Name</at>` with its `mentions` entry; the longest name wins, and an `@` inside a word is left alone. `ChatMessages.members` lists who can be mentioned. Both frontends list matching members as you type `@`; the window catches ↑↓, Enter, Tab and Esc for the list with `intercept_keystrokes` before the compose box sees them
-- [ ] Try it for real: a mention notifying someone
+- [x] Pasting images: `Command::Send` takes `pictures` (PNG, JPEG or GIF, at most 4 MB each), sent as `hostedContents` and shown at most 500 by 400. The terminal reads the clipboard with `wl-paste` or `xclip` (Ctrl+V), converting other types to PNG and large ones to JPEG. The window takes pasted images, dropped files and a file picker (+), checks them with the `image` crate, and shows thumbnails above the box; a failed send puts back the text and pictures
+- [ ] Try them for real: a mention notifying someone, and a pasted screenshot from both clipboards
 
 ## Risks and open questions
 

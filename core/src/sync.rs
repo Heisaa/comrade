@@ -3,12 +3,14 @@
 
 use serde::Serialize;
 
-use crate::api::Person;
+use crate::api::{Person, Picture};
 use crate::graph::Graph;
-use crate::graph::models::{NewBody, NewMention, NewMentioned, NewMentionedUser, NewMessage};
+use crate::graph::models::{
+    NewBody, NewHostedContent, NewMention, NewMentioned, NewMentionedUser, NewMessage,
+};
 use crate::graph::urls::MAX_PAGE;
 use crate::store::{self, ChatRow, MemberRow, MessageRow, Store};
-use crate::{Result, timestamp};
+use crate::{Error, Result, timestamp};
 
 /// Most pages to follow when fetching one chat's changes.
 const MAX_PAGES: usize = 5;
@@ -188,11 +190,16 @@ pub async fn fetch_older(graph: &Graph, store: &Store, chat_id: &str) -> Result<
     Ok(at_start)
 }
 
+/// The largest image comrade sends with a message: Graph takes at most
+/// 4 MB of hosted content.
+pub const MAX_PICTURE: usize = 4 * 1024 * 1024;
+
 /// What you wrote as Graph takes it: the text with each `@Name` of
-/// `mentions` as a mention.
-pub fn new_message(text: &str, mentions: &[Person]) -> NewMessage {
+/// `mentions` as a mention, and `pictures` under it.
+pub fn new_message(text: &str, mentions: &[Person], pictures: &[Picture]) -> Result<NewMessage> {
+    use base64::Engine;
     let names: Vec<&str> = mentions.iter().map(|p| p.name.as_str()).collect();
-    let (content, who) = crate::html::text_with_mentions(text, &names);
+    let (mut content, who) = crate::html::text_with_mentions(text, &names);
     let mentions = who
         .iter()
         .enumerate()
@@ -208,12 +215,48 @@ pub fn new_message(text: &str, mentions: &[Person]) -> NewMessage {
             },
         })
         .collect();
-    NewMessage {
+    let mut hosted_contents = Vec::with_capacity(pictures.len());
+    if !pictures.is_empty() && !text.trim().is_empty() {
+        content = format!("<p>{content}</p>");
+    } else if text.trim().is_empty() {
+        content.clear();
+    }
+    for (i, picture) in pictures.iter().enumerate() {
+        let content_type = picture_type(&picture.bytes)
+            .ok_or_else(|| Error::Refused("comrade sends only PNG, JPEG and GIF images".into()))?;
+        if picture.bytes.len() > MAX_PICTURE {
+            return Err(Error::Refused(format!(
+                "the image is {:.1} MB; Teams takes at most 4 MB",
+                picture.bytes.len() as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        let id = i + 1;
+        content.push_str("<p>");
+        content.push_str(&crate::html::hosted_image(id, picture.size));
+        content.push_str("</p>");
+        hosted_contents.push(NewHostedContent {
+            temporary_id: id.to_string(),
+            content_bytes: base64::engine::general_purpose::STANDARD.encode(&picture.bytes),
+            content_type,
+        });
+    }
+    Ok(NewMessage {
         body: NewBody {
             content_type: "html",
             content,
         },
         mentions,
+        hosted_contents,
+    })
+}
+
+/// The image types Teams shows, from their first bytes.
+fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        _ => None,
     }
 }
 
@@ -356,27 +399,63 @@ mod tests {
     }
 
     #[test]
-    fn messages_with_mentions() {
+    fn messages_with_mentions_and_pictures() {
         let robin = Person {
             user_id: "u-robin".into(),
             name: "Robin Kline".into(),
             email: None,
         };
-        let message = new_message("look @Robin Kline", std::slice::from_ref(&robin));
+        let png = Picture {
+            bytes: b"\x89PNG\r\n\x1a\nrest".to_vec(),
+            size: Some((1000, 200)),
+        };
+        let message = new_message(
+            "look @Robin Kline",
+            std::slice::from_ref(&robin),
+            std::slice::from_ref(&png),
+        )
+        .unwrap();
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
                 "body": {"contentType": "html", "content":
-                    "look <at id=\"0\">Robin Kline</at>"},
+                    "<p>look <at id=\"0\">Robin Kline</at></p>\
+                     <p><img src=\"../hostedContents/1/$value\" width=\"500\" height=\"100\" alt=\"image\"></p>"},
                 "mentions": [{"id": 0, "mentionText": "Robin Kline", "mentioned": {"user":
                     {"id": "u-robin", "displayName": "Robin Kline", "userIdentityType": "aadUser"}}}],
+                "hostedContents": [{"@microsoft.graph.temporaryId": "1",
+                    "contentBytes": "iVBORw0KGgpyZXN0", "contentType": "image/png"}],
             })
         );
-        // Without a mention, the text keeps its old form.
-        let text = new_message("a\nb", &[robin]);
+        // A picture alone; text alone keeps its old form.
+        let alone = new_message("  ", &[], std::slice::from_ref(&png)).unwrap();
+        assert!(
+            alone.body.content.starts_with("<p><img"),
+            "{}",
+            alone.body.content
+        );
+        let text = new_message("a\nb", &[robin], &[]).unwrap();
         assert_eq!(text.body.content, "a<br>b");
         assert!(text.mentions.is_empty());
+        assert!(
+            serde_json::to_value(&text)
+                .unwrap()
+                .get("hostedContents")
+                .is_none()
+        );
+        // What Teams won't take.
+        let webp = Picture {
+            bytes: b"RIFF0000WEBPVP8 ".to_vec(),
+            size: None,
+        };
+        assert!(new_message("", &[], &[webp]).is_err());
+        let huge = Picture {
+            bytes: [png.bytes.clone(), vec![0; MAX_PICTURE]].concat(),
+            size: None,
+        };
+        let err = new_message("", &[], &[huge]).unwrap_err().to_string();
+        assert!(err.contains("at most 4 MB"), "{err}");
     }
 
     #[tokio::test]

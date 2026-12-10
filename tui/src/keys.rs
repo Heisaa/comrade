@@ -45,6 +45,7 @@ pub enum Action {
     ComposeToMessages,
     ScrollUp,
     ScrollDown,
+    PasteImage,
     // Search box.
     ResultUp,
     ResultDown,
@@ -147,6 +148,7 @@ const COMPOSE: &[(&str, Action, &[&str])] = &[
     ("messages", Action::ComposeToMessages, &["tab"]),
     ("scroll_up", Action::ScrollUp, &["pageup"]),
     ("scroll_down", Action::ScrollDown, &["pagedown"]),
+    ("paste_image", Action::PasteImage, &["ctrl+v"]),
 ];
 
 const SEARCH: &[(&str, Action, &[&str])] = &[

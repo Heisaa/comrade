@@ -300,6 +300,8 @@ pub struct NewMessage {
     /// Sent even when empty, so an edit that takes a mention out clears
     /// it.
     pub mentions: Vec<NewMention>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosted_contents: Vec<NewHostedContent>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,6 +333,18 @@ pub struct NewMentionedUser {
     pub display_name: String,
     /// Always `aadUser`.
     pub user_identity_type: &'static str,
+}
+
+/// An image sent with a message: the body's
+/// `<img src="../hostedContents/{temporary_id}/$value">`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewHostedContent {
+    #[serde(rename = "@microsoft.graph.temporaryId")]
+    pub temporary_id: String,
+    /// Base64.
+    pub content_bytes: String,
+    pub content_type: &'static str,
 }
 
 #[cfg(test)]

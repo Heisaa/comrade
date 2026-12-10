@@ -24,9 +24,10 @@ use time::{Date, OffsetDateTime};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::LOCAL_OFFSET;
+use crate::clipboard;
 use crate::images::{Images, Want};
 use crate::keys::{Action, Context, Keymap};
-use crate::view::{Focus, LinkItem, Ui};
+use crate::view::{Focus, LinkItem, Pending, Ui};
 
 /// Message bodies start after "HH:MM  ".
 const INDENT: usize = 7;
@@ -682,7 +683,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             ui.pending
                 .iter()
                 .filter(|p| p.chat_id == open.id)
-                .map(|p| pending_line(&p.text, usize::from(inner.width)))
+                .map(|p| pending_line(p, usize::from(inner.width)))
                 .collect()
         })
         .unwrap_or_default();
@@ -937,9 +938,22 @@ fn compose_height(ui: &Ui, width: u16) -> u16 {
     u16::try_from(rows.clamp(1, 6)).unwrap_or(6) + 1
 }
 
-/// Above the compose box: the people for the `@name` being typed.
+/// Above the compose box: the images to send, and the people for the
+/// `@name` being typed.
 fn compose_extras(ui: &Ui, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    let writing = &ui.writing;
+    if !writing.pictures.is_empty() {
+        let list: Vec<String> = writing.pictures.iter().map(clipboard::describe).collect();
+        let mut spans = vec![
+            Span::styled(" ▣ ", Style::new().fg(ACCENT)),
+            Span::raw(list.join(" · ")),
+        ];
+        if ui.focus == Focus::Compose && ui.compose.is_empty() {
+            spans.push(Span::styled(" · Backspace drops it", Style::new().dim()));
+        }
+        lines.push(Line::from(spans));
+    }
     if ui.focus == Focus::Compose
         && let Some(mention) = &ui.mention
     {
@@ -1014,14 +1028,26 @@ fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
 }
 
 /// A message still on its way to Graph.
-fn pending_line(text: &str, width: usize) -> Line<'static> {
+fn pending_line(pending: &Pending, width: usize) -> Line<'static> {
     let label = "sending… ";
-    let first = text.lines().next().unwrap_or("");
+    let mut what = pending.text.lines().next().unwrap_or("").to_owned();
+    let images = match pending.writing.pictures.len() {
+        0 => None,
+        1 => Some("an image".to_owned()),
+        n => Some(format!("{n} images")),
+    };
+    if let Some(images) = images {
+        what = if what.is_empty() {
+            images
+        } else {
+            format!("{what} + {images}")
+        };
+    }
     Line::from(vec![
         Span::raw(" ".repeat(INDENT)),
         Span::styled(label, Style::new().dim().italic()),
         Span::styled(
-            fit(first, width.saturating_sub(INDENT + label.width())),
+            fit(&what, width.saturating_sub(INDENT + label.width())),
             Style::new().dim(),
         ),
     ])
@@ -1420,6 +1446,9 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
     if let Some(error) = &ui.error {
         add(Span::styled(error.clone(), Style::new().fg(Color::Red)));
     }
+    if let Some(notice) = &ui.notice {
+        add(Span::styled(notice.clone(), Style::new().dim()));
+    }
     if let Some((_, what)) = &ui.opening {
         add(Span::styled(format!("opening {what}…"), Style::new().dim()));
     }
@@ -1518,6 +1547,7 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
                 keys.pair(compose, Action::ScrollUp, Action::ScrollDown),
                 "scroll",
             ),
+            (first(compose, Action::PasteImage), "image"),
             (first(compose, Action::ComposeToMessages), "messages"),
             (
                 keys.first_while_typing(Action::Quit).map(|k| k.to_string()),
@@ -2678,7 +2708,7 @@ mod tests {
         );
         assert_eq!(
             status_hints(&keys, Focus::Compose),
-            "PgUp/PgDn scroll  Tab messages  Ctrl+C quit "
+            "PgUp/PgDn scroll  Ctrl+V image  Tab messages  Ctrl+C quit "
         );
         let mut bindings = KeyBindings::default();
         let list = |keys: &[&str]| KeyList(keys.iter().map(|k| k.to_string()).collect());

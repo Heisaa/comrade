@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use comrade_core::api::{
@@ -15,11 +16,12 @@ use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use comrade_core::store::Importance;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
-    Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke,
-    ListAlignment, MouseButton, ObjectFit, ScrollStrategy, SharedString, StrikethroughStyle,
-    StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun, UnderlineStyle,
-    UniformListScrollHandle, Window, div, font, img, prelude::*, px, relative, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, ElementId, Entity,
+    ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
+    ImageSource, KeyDownEvent, Keystroke, ListAlignment, MouseButton, ObjectFit, PathPromptOptions,
+    ScrollStrategy, SharedString, StrikethroughStyle, StyleRefinement, StyledImage, StyledText,
+    Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div, font, img,
+    prelude::*, px, relative, uniform_list,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -28,7 +30,7 @@ use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::tooltip::Tooltip;
 
 use crate::backend::{self, Source, Update};
-use crate::images::{self, Images, Look};
+use crate::images::{self, Attached, Images, Look};
 use crate::keys::{Action, Keymap};
 use crate::model::{
     Block, ChatItem, MessageItem, Messages, Piece, Quote, Rgb, clock, colors, mention_at,
@@ -53,6 +55,8 @@ const COLUMN_PADDING: f32 = 28.0;
 const MESSAGE_GROUP: &str = "message";
 /// How long a message a quote led to stays lit up.
 const FLASH: std::time::Duration = std::time::Duration::from_millis(1200);
+/// A picture waiting to be sent, over the compose box.
+const THUMBNAIL: f32 = 72.0;
 
 /// The desktop's fonts, by name: GPUI resolves families by name only.
 #[derive(Debug, Clone)]
@@ -170,6 +174,7 @@ struct Pending {
     /// The message it replies to.
     quote: Option<Quote>,
     mentions: Vec<Person>,
+    pictures: Vec<Attached>,
 }
 
 /// The chat's members over the compose box, while you type `@` and a name.
@@ -208,6 +213,8 @@ pub struct Comrade {
     /// The people picked from the mention list for what you're writing,
     /// in each chat.
     picked: HashMap<String, Vec<Person>>,
+    /// Pictures to send with the next message in each chat.
+    attached: HashMap<String, Vec<Attached>>,
     mention_list: Option<MentionList>,
     /// The message a click on a quote scrolled to, lit up for a moment.
     flash: Option<String>,
@@ -296,6 +303,7 @@ impl Comrade {
             drafts: HashMap::new(),
             replies: HashMap::new(),
             picked: HashMap::new(),
+            attached: HashMap::new(),
             mention_list: None,
             flash: None,
             pending: Vec::new(),
@@ -384,18 +392,16 @@ impl Comrade {
                     return;
                 };
                 let pending = self.pending.remove(at);
-                if let Some(error) = error {
-                    self.restore_unsent(&chat_id, &pending.text, window, cx);
-                    if let Some(quote) = pending.quote {
-                        self.replies.entry(chat_id.clone()).or_insert(quote);
+                debug_assert_eq!(pending.chat_id, chat_id);
+                match error {
+                    Some(error) => {
+                        self.error = Some(self.restore_failed(pending, &error, window, cx))
                     }
-                    self.picked
-                        .entry(chat_id)
-                        .or_default()
-                        .extend(pending.mentions);
-                    self.error = Some(format!(
-                        "Couldn't send: {error}. The message is back in its compose box."
-                    ));
+                    None => {
+                        for picture in &pending.pictures {
+                            forget(picture, cx);
+                        }
+                    }
                 }
             }
             Event::ImageFetched { url, result } => {
@@ -615,38 +621,87 @@ impl Comrade {
         }
     }
 
+    /// Send what's in the compose box, with the pictures attached.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
+        if self.api.is_none() {
+            return;
+        }
+        let chat_id = open.id.clone();
         let value = self.compose.read(cx).value().to_string();
-        let text = value.trim_end().trim_start_matches('\n');
-        if text.trim().is_empty() || self.api.is_none() {
+        let text = value.trim_end().trim_start_matches('\n').to_owned();
+        let mentions = mentioned(&text, self.picked.get(&chat_id).map_or(&[], Vec::as_slice));
+        let pictures = self.attached.remove(&chat_id).unwrap_or_default();
+        if text.trim().is_empty() && pictures.is_empty() {
             return;
         }
         self.last_local_id += 1;
-        let chat_id = open.id.clone();
         let quote = self.replies.remove(&chat_id);
-        let mentions = mentioned(text, &self.picked.remove(&chat_id).unwrap_or_default());
         self.command(Command::Send {
             chat_id: chat_id.clone(),
-            text: text.to_owned(),
+            text: text.clone(),
             local_id: self.last_local_id,
             quote: quote.as_ref().and_then(|q| q.message_id.clone()),
             mentions: mentions.clone(),
+            pictures: pictures.iter().map(|a| a.picture.clone()).collect(),
         });
+        self.picked.remove(&chat_id);
         self.pending.push(Pending {
             local_id: self.last_local_id,
             chat_id,
-            text: text.to_owned(),
+            text,
             quote,
             mentions,
+            pictures,
         });
         self.error = None;
         self.mention_list = None;
-        self.compose
-            .update(cx, |compose, cx| compose.set_value("", window, cx));
+        self.set_compose(String::new(), window, cx);
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         cx.notify();
+    }
+
+    /// Put `text` in the compose box, with the cursor at its end.
+    fn set_compose(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.compose.update(cx, |compose, cx| {
+            compose.set_value(text, window, cx);
+            compose.set_selected_range(end..end, cx);
+        });
+    }
+
+    /// Put a message that failed to send back where it was written, with
+    /// its reply, mentions and pictures. What to tell you.
+    fn restore_failed(
+        &mut self,
+        pending: Pending,
+        error: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Pending {
+            chat_id,
+            text,
+            quote,
+            mentions,
+            pictures,
+            ..
+        } = pending;
+        self.restore_unsent(&chat_id, &text, window, cx);
+        if let Some(quote) = quote {
+            self.replies.entry(chat_id.clone()).or_insert(quote);
+        }
+        self.picked
+            .entry(chat_id.clone())
+            .or_default()
+            .extend(mentions);
+        if !pictures.is_empty() {
+            let since = self.attached.remove(&chat_id).unwrap_or_default();
+            self.attached
+                .insert(chat_id, pictures.into_iter().chain(since).collect());
+        }
+        format!("Couldn't send: {error}. The message is back in its compose box.")
     }
 
     /// Put a message that failed to send back where it was written, above
@@ -658,18 +713,14 @@ impl Comrade {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let join = |failed: &str, since: &str| {
-            if since.trim().is_empty() {
-                failed.to_owned()
-            } else {
-                format!("{failed}\n{since}")
-            }
+        let join = |failed: &str, since: &str| match (failed.trim(), since.trim()) {
+            (_, "") => failed.to_owned(),
+            ("", _) => since.to_owned(),
+            _ => format!("{failed}\n{since}"),
         };
         if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
             let since = self.compose.read(cx).value().to_string();
-            let restored = join(text, &since);
-            self.compose
-                .update(cx, |compose, cx| compose.set_value(restored, window, cx));
+            self.set_compose(join(text, &since), window, cx);
         } else {
             let since = self.drafts.remove(chat_id).unwrap_or_default();
             self.drafts.insert(chat_id.to_owned(), join(text, &since));
@@ -783,7 +834,7 @@ impl Comrade {
     }
 }
 
-// ---------------------------------------------------------------- mentions
+// ---------------------------------------------------- mentions, pictures
 
 impl Comrade {
     /// Keys taken before the compose box has them: the mention list's.
@@ -808,6 +859,16 @@ impl Comrade {
         }
         cx.notify();
         true
+    }
+
+    /// The compose box, if a chat is open; the window, if not.
+    fn focus_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.is_some() {
+            self.compose
+                .update(cx, |compose, cx| compose.focus(window, cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Show the members whose name you're typing after `@`, or stop.
@@ -863,6 +924,120 @@ impl Comrade {
         });
         cx.notify();
     }
+
+    /// Attach pictures to the next message in a chat, and say why any
+    /// can't be.
+    fn add_pictures(
+        &mut self,
+        chat_id: &str,
+        found: Vec<Result<Attached, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        let attached = self.attached.entry(chat_id.to_owned()).or_default();
+        let mut errors = Vec::new();
+        for picture in found {
+            match picture {
+                Ok(picture) => attached.push(picture),
+                Err(why) => errors.push(why),
+            }
+        }
+        self.error = (!errors.is_empty()).then(|| errors.join(" "));
+        cx.notify();
+    }
+
+    /// Attach the pictures in these files, read off the UI thread.
+    fn attach_files(
+        &mut self,
+        chat_id: String,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read = cx.background_executor().spawn(async move {
+            paths
+                .iter()
+                .map(|path| images::attach_file(path))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| this.add_pictures(&chat_id, found, cx));
+        })
+        .detach();
+    }
+
+    /// Choose pictures to attach in the desktop's file picker.
+    fn pick_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        let chat_id = open.id.clone();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match chosen.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("Couldn't open the file picker: {e}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.attach_files(chat_id, paths, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Ctrl+V in the compose box: pictures are attached, text goes in as
+    /// usual. Whether it was pictures.
+    fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = &self.open else { return false };
+        let chat_id = open.id.clone();
+        let mut pasted = Vec::new();
+        let mut files = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    pasted.push(images::attach(image.bytes.clone(), "The pasted picture"))
+                }
+                ClipboardEntry::ExternalPaths(paths) => files.extend_from_slice(paths.paths()),
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if pasted.is_empty() && files.is_empty() {
+            return false;
+        }
+        self.add_pictures(&chat_id, pasted, cx);
+        if !files.is_empty() {
+            self.attach_files(chat_id, files, window, cx);
+        }
+        true
+    }
+
+    fn remove_picture(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        if let Some(attached) = self.attached.get_mut(&open.id)
+            && ix < attached.len()
+        {
+            forget(&attached.remove(ix), cx);
+        }
+        cx.notify();
+    }
+}
+
+/// Let go of a picture's thumbnail, decoded by GPUI.
+fn forget(picture: &Attached, cx: &mut App) {
+    ImageSource::from(picture.thumbnail.clone()).remove_asset(cx);
 }
 
 /// Of a batch of updates, every chat list but the last and every message
@@ -1117,9 +1292,15 @@ impl Comrade {
             .into_any_element()
     }
 
-    fn chat_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn chat_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
-        let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let pane = div()
+            .id("chat")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col();
         let Some(open) = &self.open else {
             return pane
                 .child(
@@ -1131,7 +1312,8 @@ impl Comrade {
                         .text_color(color(colors::DIM))
                         .child("Pick a chat on the left."),
                 )
-                .children(self.error_line(cx).map(|line| line.pb(px(12.0))));
+                .children(self.error_line(cx).map(|line| line.pb(px(12.0))))
+                .into_any_element();
         };
         let title = self
             .chat(&open.id)
@@ -1194,11 +1376,22 @@ impl Comrade {
             .iter()
             .filter(|p| p.chat_id == open.id)
             .map(|p| {
+                let first = p.text.lines().next().unwrap_or("");
+                let pictures = match p.pictures.len() {
+                    0 => String::new(),
+                    1 => "a picture".into(),
+                    n => format!("{n} pictures"),
+                };
+                let line = match (first.is_empty(), pictures.is_empty()) {
+                    (_, true) => format!("Sending: {first}"),
+                    (true, false) => format!("Sending {pictures}"),
+                    (false, false) => format!("Sending: {first} (and {pictures})"),
+                };
                 column()
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(color(colors::DIM))
-                    .child(format!("Sending: {}", p.text.lines().next().unwrap_or("")))
+                    .child(line)
                     .into_any_element()
             })
             .collect();
@@ -1254,10 +1447,47 @@ impl Comrade {
                         })),
                 )
         });
+        let attached = self
+            .attached
+            .get(&open.id)
+            .filter(|a| !a.is_empty())
+            .map(|attached| thumbnails(attached, cx));
         let mentions = self
             .mention_list
             .as_ref()
             .map(|list| mention_list(list, cx));
+        let paste = {
+            let view = cx.weak_entity();
+            move |item: &ClipboardItem, window: &mut Window, cx: &mut App| {
+                view.update(cx, |view, cx| view.paste(item, window, cx))
+                    .unwrap_or(false)
+            }
+        };
+        let attach = div()
+            .id("attach")
+            .flex_none()
+            .mr(px(8.0))
+            .mb(px(7.0))
+            .size(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(18.0))
+            .text_color(color(colors::DIM))
+            .hover(|style| {
+                style
+                    .bg(color(colors::SELECTED))
+                    .text_color(color(colors::TEXT))
+            })
+            .child("+")
+            .tooltip(|window, cx| {
+                Tooltip::new("Attach pictures (or paste or drop them)").build(window, cx)
+            })
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.pick_pictures(window, cx)),
+            );
         let compose = column().flex_none().pt(px(8.0)).pb(px(20.0)).child(
             div()
                 .relative()
@@ -1266,14 +1496,24 @@ impl Comrade {
                 .bg(color(colors::SURFACE))
                 .rounded(px(10.0))
                 .children(replying)
+                .children(attached)
                 .child(
-                    Textarea::new(&self.compose)
-                        .bordered(false)
-                        .bg(color(colors::SURFACE))
-                        .rounded(px(10.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .text_size(px(14.0)),
+                    div()
+                        .flex()
+                        .items_end()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Textarea::new(&self.compose)
+                                    .bordered(false)
+                                    .bg(color(colors::SURFACE))
+                                    .rounded(px(10.0))
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .text_size(px(14.0))
+                                    .on_paste(paste),
+                            ),
+                        )
+                        .child(attach),
                 )
                 .children(mentions),
         );
@@ -1290,6 +1530,15 @@ impl Comrade {
             .children(sending)
             .children(self.error_line(cx))
             .child(compose)
+            // Pictures dropped on the chat go with the next message.
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color(colors::HOVER)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(open) = &this.open {
+                    let chat_id = open.id.clone();
+                    this.attach_files(chat_id, paths.paths().to_vec(), window, cx);
+                }
+            }))
+            .into_any_element()
     }
 
     /// The last thing that went wrong; clicking it dismisses it.
@@ -1508,6 +1757,61 @@ fn button(
         .hover(|style| style.bg(color(colors::SELECTED)))
         .child(label)
         .on_click(on_click)
+}
+
+/// The pictures to go with the next message, small, each with × to take
+/// it away.
+fn thumbnails(attached: &[Attached], cx: &mut Context<Comrade>) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .pt(px(12.0))
+        .children(attached.iter().enumerate().map(|(ix, picture)| {
+            let about = match picture.picture.size {
+                Some((width, height)) => format!(
+                    "{width} × {height}, {} kB",
+                    picture.picture.bytes.len().div_ceil(1024)
+                ),
+                None => format!("{} kB", picture.picture.bytes.len().div_ceil(1024)),
+            };
+            div()
+                .id(ElementId::NamedInteger("attached".into(), ix as u64))
+                .relative()
+                .size(px(THUMBNAIL))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(color(colors::BACKGROUND))
+                .tooltip(move |window, cx| Tooltip::new(about.clone()).build(window, cx))
+                .child(
+                    img(picture.thumbnail.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .id(ElementId::NamedInteger("unattach".into(), ix as u64))
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .size(px(20.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(color(colors::SIDEBAR).opacity(0.85))
+                        .text_size(px(14.0))
+                        .text_color(color(colors::DIM))
+                        .hover(|style| style.text_color(color(colors::TEXT)))
+                        .child("×")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.remove_picture(ix, cx);
+                            this.focus_compose(window, cx);
+                        })),
+                )
+        }))
 }
 
 /// The members you may be naming, over the compose box. A click picks one

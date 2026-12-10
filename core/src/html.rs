@@ -194,6 +194,20 @@ pub fn text_with_mentions(text: &str, names: &[&str]) -> (String, Vec<usize>) {
     (out, found)
 }
 
+/// An image sent with a message, for the body: it points at the hosted
+/// content with this temporary id, and is shown at its own size, or
+/// smaller to fit 500 by 400 pixels.
+pub fn hosted_image(temporary_id: usize, size: Option<(u32, u32)>) -> String {
+    let mut tag = format!("<img src=\"../hostedContents/{temporary_id}/$value\"");
+    if let Some((w, h)) = size.filter(|&(w, h)| w > 0 && h > 0) {
+        let scale = (500.0 / f64::from(w)).min(400.0 / f64::from(h)).min(1.0);
+        let shown = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+        let _ = write!(tag, " width=\"{}\" height=\"{}\"", shown(w), shown(h));
+    }
+    tag.push_str(" alt=\"image\">");
+    tag
+}
+
 fn run_style(tags: &[RichAnnotation]) -> RunStyle {
     let mut style = RunStyle::default();
     for tag in tags {
@@ -672,6 +686,26 @@ mod tests {
         // Names are escaped too.
         let (html, _) = text_with_mentions("@A<b>", &["A<b>"]);
         assert_eq!(html, "<at id=\"0\">A&lt;b&gt;</at>");
+    }
+
+    #[test]
+    fn images_you_send() {
+        assert_eq!(
+            hosted_image(1, Some((1920, 1080))),
+            "<img src=\"../hostedContents/1/$value\" width=\"500\" height=\"281\" alt=\"image\">"
+        );
+        assert_eq!(
+            hosted_image(2, Some((100, 900))),
+            "<img src=\"../hostedContents/2/$value\" width=\"44\" height=\"400\" alt=\"image\">"
+        );
+        assert_eq!(
+            hosted_image(3, Some((30, 20))),
+            "<img src=\"../hostedContents/3/$value\" width=\"30\" height=\"20\" alt=\"image\">"
+        );
+        assert_eq!(
+            hosted_image(4, None),
+            "<img src=\"../hostedContents/4/$value\" alt=\"image\">"
+        );
     }
 
     #[test]

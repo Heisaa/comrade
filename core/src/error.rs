@@ -51,6 +51,11 @@ pub enum Error {
     #[error("{0}")]
     Open(String),
 
+    /// Something comrade won't send, such as an image that's too large;
+    /// the text says why.
+    #[error("{0}")]
+    Refused(String),
+
     #[error("the cache thread has stopped")]
     StoreClosed,
 

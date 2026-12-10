@@ -7,8 +7,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, ApiOptions, ChatMessages, Command, Event, Message, Person, QUICK_REACTIONS, SearchResult,
-    SyncStatus,
+    Api, ApiOptions, ChatMessages, Command, Event, Message, Person, Picture, QUICK_REACTIONS,
+    SearchResult, SyncStatus,
 };
 use comrade_core::html::{self, TargetKind};
 use comrade_core::notify::DesktopNotifier;
@@ -30,9 +30,10 @@ use ratatui::widgets::ListState;
 use ratatui_image::picker::Picker;
 use ratatui_textarea::{TextArea, WrapMode};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::App;
+use crate::clipboard::{self, Pasted};
 use crate::draw::{self, Areas, Rendered, Target};
 use crate::images::{Encoded, Images};
 use crate::keys::{Action, Context, Keymap};
@@ -70,6 +71,8 @@ pub struct Ui {
     pub mention: Option<Mentioning>,
     /// Esc hid the list of people for the `@` here (row, column).
     mention_hidden: Option<(usize, usize)>,
+    /// Worth saying, but not an error: gone with the next key.
+    pub notice: Option<String>,
     /// Messages on their way to Graph.
     pub pending: Vec<Pending>,
     pub push: Option<PushStatus>,
@@ -89,6 +92,8 @@ pub struct Ui {
     pub picking: Option<Picking>,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Saved>,
+    /// Images read from the clipboard come back here, for a chat.
+    clipboard: Option<UnboundedSender<(String, Pasted)>>,
     notifier: Option<Arc<DesktopNotifier>>,
     /// Chats with a desktop notification showing.
     notified: HashSet<String>,
@@ -248,9 +253,16 @@ pub struct Writing {
     /// People picked from the list for `@`; those whose `@Name` is still
     /// in the text are mentioned.
     pub mentions: Vec<Person>,
+    /// Images to send under the text.
+    pub pictures: Vec<Picture>,
 }
 
 impl Writing {
+    /// Nothing but (maybe) the text.
+    pub fn is_empty(&self) -> bool {
+        self.pictures.is_empty()
+    }
+
     /// The people `text` still mentions, each once.
     fn mentioned(&self, text: &str) -> Vec<Person> {
         let mut people: Vec<Person> = Vec::new();
@@ -274,7 +286,7 @@ pub struct Saved {
 
 impl Saved {
     fn is_empty(&self) -> bool {
-        self.lines.iter().all(String::is_empty)
+        self.lines.iter().all(String::is_empty) && self.writing.is_empty()
     }
 
     /// Put a message that failed back, above the text.
@@ -287,9 +299,11 @@ impl Saved {
         lines.extend(now);
         let mut mentions = failed.mentions;
         mentions.extend(writing.mentions);
+        let mut pictures = failed.pictures;
+        pictures.extend(writing.pictures);
         Saved {
             lines,
-            writing: Writing { mentions },
+            writing: Writing { mentions, pictures },
         }
     }
 }
@@ -453,6 +467,8 @@ async fn event_loop(
     let mut ui = Ui::new();
     ui.notifier = notifier;
     ui.keys = keys;
+    let (pasted_tx, mut pasted) = tokio::sync::mpsc::unbounded_channel();
+    ui.clipboard = Some(pasted_tx);
     let mut encoded = None;
     if let Some((images, done)) = images {
         ui.images = Some(images);
@@ -481,6 +497,7 @@ async fn event_loop(
                 Some(event) => ui.on_event(event, api),
                 None => return Err(Error::Push("the core stopped".into())),
             },
+            Some((chat_id, result)) = pasted.recv() => ui.on_pasted(&chat_id, result),
             Some(done) = async {
                 match &mut encoded {
                     Some(rx) => rx.recv().await,
@@ -549,6 +566,8 @@ impl Ui {
             writing: Writing::default(),
             mention: None,
             mention_hidden: None,
+            notice: None,
+            clipboard: None,
             pending: Vec::new(),
             push: None,
             sync: None,
@@ -672,6 +691,25 @@ impl Ui {
                 self.error = Some(format!("Signed out ({why}). Quit and run `comrade login`."))
             }
             Event::Error(message) => self.error = Some(message),
+        }
+    }
+
+    /// An image read from the clipboard, for the chat it was pasted in;
+    /// or why there's none.
+    pub fn on_pasted(&mut self, chat_id: &str, result: Pasted) {
+        self.notice = None;
+        let picture = match result {
+            Ok(picture) => picture,
+            Err(why) => {
+                self.error = Some(why);
+                return;
+            }
+        };
+        if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
+            self.writing.pictures.push(picture);
+        } else {
+            let draft = self.drafts.entry(chat_id.to_owned()).or_default();
+            draft.writing.pictures.push(picture);
         }
     }
 
@@ -848,6 +886,7 @@ impl Ui {
     pub fn on_key(&mut self, key: KeyEvent, api: &Api) {
         // Any key dismisses the last error.
         self.error = None;
+        self.notice = None;
         if self.focus == Focus::Compose && self.mention_key(key) {
             return;
         }
@@ -902,12 +941,22 @@ impl Ui {
             Action::Send => self.send(api),
             Action::ScrollUp => self.scroll(Action::PageUp, api),
             Action::ScrollDown => self.scroll(Action::PageDown, api),
+            Action::PasteImage => self.paste_image(),
             _ => {}
         }
     }
 
-    /// A key the compose box takes as it is.
+    /// A key the compose box takes as it is. In an empty box, Backspace
+    /// takes the last image away.
     fn compose_typing(&mut self, key: KeyEvent) {
+        if key.modifiers.is_empty()
+            && key.code == KeyCode::Backspace
+            && self.compose.is_empty()
+            && !self.writing.pictures.is_empty()
+        {
+            self.writing.pictures.pop();
+            return;
+        }
         self.compose.input(key);
         self.update_mention();
     }
@@ -1007,6 +1056,20 @@ impl Ui {
         {
             self.writing.mentions.push(person);
         }
+    }
+
+    /// Read an image from the clipboard, off this thread; it comes back
+    /// to [`Ui::on_pasted`].
+    fn paste_image(&mut self) {
+        let Some(open) = &self.open else { return };
+        let Some(done) = self.clipboard.clone() else {
+            return;
+        };
+        let chat_id = open.id.clone();
+        self.notice = Some("Reading the clipboard…".into());
+        tokio::spawn(async move {
+            let _ = done.send((chat_id, clipboard::image().await));
+        });
     }
 
     /// Take what's in the compose box, leaving it empty.
@@ -1393,11 +1456,13 @@ impl Ui {
         }
     }
 
+    /// Send what's in the compose box.
     fn send(&mut self, api: &Api) {
         let Some(open) = &mut self.open else { return };
         let text = self.compose.lines().join("\n");
         let text = text.trim_end().trim_start_matches('\n').to_owned();
-        if text.trim().is_empty() {
+        // Images can go alone.
+        if text.trim().is_empty() && self.writing.pictures.is_empty() {
             return;
         }
         self.last_local_id += 1;
@@ -1411,6 +1476,7 @@ impl Ui {
             local_id,
             quote: None,
             mentions: writing.mentions.clone(),
+            pictures: writing.pictures.clone(),
         });
         self.pending.push(Pending {
             local_id,
@@ -2243,5 +2309,46 @@ mod tests {
             panic!("not sent");
         };
         assert_eq!(mentions, [megan]);
+    }
+
+    #[tokio::test]
+    async fn images_go_with_the_message() {
+        let (api, mut sent) = Api::detached();
+        let mut terminal = terminal();
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a"), chat("b")];
+        open(&mut ui, &api, 0);
+        while sent.try_recv().is_ok() {}
+        let picture = Picture {
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            size: Some((1920, 1080)),
+        };
+
+        ui.on_pasted("a", Err("The clipboard has no image.".into()));
+        assert_eq!(ui.error.as_deref(), Some("The clipboard has no image."));
+        ui.on_pasted("a", Ok(picture.clone()));
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains("▣ image 1920×1080, 1 KB · Backspace drops it"),
+            "{shown}"
+        );
+        ui.on_key(KeyEvent::from(KeyCode::Backspace), &api);
+        assert!(ui.writing.pictures.is_empty());
+
+        // One for a chat you've left waits there.
+        ui.on_pasted("b", Ok(picture.clone()));
+        assert!(ui.writing.pictures.is_empty());
+
+        // An image can go without text.
+        ui.on_pasted("a", Ok(picture.clone()));
+        ui.on_key(KeyEvent::from(KeyCode::Enter), &api);
+        let Command::Send { text, pictures, .. } = sent.try_recv().unwrap() else {
+            panic!("not sent");
+        };
+        assert_eq!((text.as_str(), pictures), ("", vec![picture.clone()]));
+        assert!(screen_of(&mut terminal, &mut ui).contains("sending… an image"));
+
+        open(&mut ui, &api, 1);
+        assert_eq!(ui.writing.pictures, [picture]);
     }
 }
