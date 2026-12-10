@@ -5,6 +5,7 @@
 mod backend;
 mod images;
 mod model;
+mod text;
 mod window;
 
 use std::process::ExitCode;

@@ -1189,6 +1189,7 @@ name = "comrade-gui"
 version = "0.1.0"
 dependencies = [
  "comrade-core",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

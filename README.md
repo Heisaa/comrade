@@ -106,9 +106,16 @@ The refresh token is kept in the Secret Service keyring, or in
 
 The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
-scroll up), clickable links and files, images in messages, the compose box,
-marking chats read, desktop notifications and the status line work; search,
-mark unread, the list of links and images, and key bindings don't yet.
+scroll up), clickable links and files, images in messages, selecting and
+copying text, the compose box, marking chats read, desktop notifications and
+the status line work; search, mark unread, the list of links and images, and
+key bindings don't yet.
+
+Select message text with the mouse (drag, or double-click a word,
+triple-click a paragraph), across messages too, and copy it with Ctrl+C;
+what you select is also there for a middle click, as in other Linux apps.
+The selection covers what's on screen: scrolling clears it, and dragging past
+the top or bottom doesn't scroll.
 
 Images show in their messages, at the size Teams showed them (at most
 480×360), and GIFs move while the window has focus. Clicking one opens it

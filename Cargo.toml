@@ -24,6 +24,9 @@ futures-util = { version = "0.3", default-features = false }
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland"] }
 gpui-component = "=0.13.0"
+# What gpui-component builds on, for the window's text selection, which
+# gpui-component doesn't re-export. Already in the build through it.
+gpui-base = "=0.13.0"
 # gpui-component's icons (Lucide), registered as the app's assets.
 gpui-kit-assets = "=0.13.0"
 # The version GPUI uses, for decoding images in messages.

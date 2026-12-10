@@ -4,6 +4,7 @@
 //! says what's happening instead.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -12,16 +13,18 @@ use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontStyle,
-    FontWeight, Hsla, InteractiveText, KeyBinding, ListAlignment, ObjectFit, SharedString,
+    FontWeight, Hsla, KeyBinding, ListAlignment, MouseButton, ObjectFit, SharedString,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun,
     UnderlineStyle, Window, actions, div, font, img, prelude::*, px, uniform_list,
 };
+use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 
 use crate::backend::{self, Source, Update};
 use crate::images::{self, Images, Look};
 use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Rgb, clock, colors};
+use crate::text::MessageText;
 
 /// How tall a message counts as until it has been on screen, for the
 /// scroll bar.
@@ -432,6 +435,7 @@ impl Comrade {
                 compose.set_placeholder(placeholder, window, cx);
             });
             self.open = Some(OpenChat::new(id.clone()));
+            TextSelection::clear(window, cx);
             self.scroller
                 .update(cx, |scroller, cx| scroller.reset(0, cx));
             self.command(Command::OpenChat { chat_id: id });
@@ -608,6 +612,27 @@ impl Render for Comrade {
                 this.images.update(cx, |images, _| images.retry());
                 this.command(Command::Refresh);
             }))
+            // What you select in the messages is there for a middle click
+            // elsewhere, as Linux apps do; Ctrl+C copies it.
+            .on_mouse_up(MouseButton::Left, |_, window, cx| {
+                if !TextSelection::has_selection(window, cx) {
+                    return;
+                }
+                // Read two frames on: the selection reaches the paragraphs
+                // at the end of one, and they work out their selected text
+                // as they're drawn in the next. Until then a paragraph newly
+                // selected gives all of its text.
+                window.refresh();
+                window.on_next_frame(|window, _| {
+                    window.refresh();
+                    window.on_next_frame(|window, cx| {
+                        let text = TextSelection::selected_text(window, cx);
+                        if !text.trim().is_empty() {
+                            cx.write_to_primary(ClipboardItem::new_string(text.trim().to_owned()));
+                        }
+                    });
+                });
+            })
             .track_focus(&self.focus)
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -782,6 +807,7 @@ impl Comrade {
                     Some(item) => {
                         let row = Row {
                             ix,
+                            id: &item.id,
                             fonts: &fonts,
                             view: &view,
                             images: &images,
@@ -1081,6 +1107,8 @@ fn rows_unpadded() -> StyleRefinement {
 /// What drawing a message row needs.
 struct Row<'a> {
     ix: usize,
+    /// The message's.
+    id: &'a str,
     fonts: &'a Fonts,
     view: &'a gpui::WeakEntity<Comrade>,
     images: &'a Entity<Images>,
@@ -1149,7 +1177,7 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
     }
     for (b, block) in item.blocks.iter().enumerate() {
         body = body.child(match block {
-            Block::Text(pieces) => paragraph(row.ix, b, pieces, row.fonts, row.view),
+            Block::Text(pieces) => paragraph(row, b, pieces),
             Block::Image(image) => picture(row, b, image, window, cx),
         });
     }
@@ -1237,22 +1265,17 @@ fn picture(
     }
 }
 
-/// A paragraph is one `StyledText`, wrapped to the width, with a run per
-/// piece; links can be clicked. An empty one is a blank line.
-fn paragraph(
-    ix: usize,
-    p: usize,
-    pieces: &[Piece],
-    fonts: &Fonts,
-    view: &gpui::WeakEntity<Comrade>,
-) -> AnyElement {
+/// A paragraph is one [`MessageText`], wrapped to the width, with a run per
+/// piece; it can be selected and copied, and its links clicked. An empty
+/// one is a blank line.
+fn paragraph(row: &Row, p: usize, pieces: &[Piece]) -> AnyElement {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(pieces.len());
     let mut links: Vec<(Range<usize>, String, String)> = Vec::new();
     for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
         let start = text.len();
         text.push_str(&piece.text);
-        runs.push(run(piece, fonts));
+        runs.push(run(piece, row.fonts));
         if let Some(url) = &piece.style.link {
             links.push((start..text.len(), url.clone(), piece.text.trim().to_owned()));
         }
@@ -1260,23 +1283,35 @@ fn paragraph(
     if text.is_empty() {
         return div().h(px(20.0)).into_any_element();
     }
-    let styled = StyledText::new(text).with_runs(runs);
+    let text = MessageText::new(
+        ElementId::NamedInteger("text".into(), paragraph_key(row.id, p)),
+        text,
+        runs,
+        color(colors::ACCENT).opacity(0.3),
+    )
+    .order(((row.ix as u64) << 16) | p as u64);
     if links.is_empty() {
-        return styled.into_any_element();
+        return text.into_any_element();
     }
     let ranges = links.iter().map(|(range, _, _)| range.clone()).collect();
-    let view = view.clone();
-    // Unique within the list, which gives its rows no IDs of their own.
-    let id = ElementId::NamedInteger("text".into(), ((ix as u64) << 16) | p as u64);
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |i, _window, cx| {
-            let (_, url, label) = links[i].clone();
-            let _ = view.update(cx, |view, cx| {
-                view.open_link(url, label);
-                cx.notify();
-            });
-        })
-        .into_any_element()
+    let view = row.view.clone();
+    text.links(ranges, move |i, _window, cx| {
+        let (_, url, label) = links[i].clone();
+        let _ = view.update(cx, |view, cx| {
+            view.open_link(url, label);
+            cx.notify();
+        });
+    })
+    .into_any_element()
+}
+
+/// Paragraph `p` of message `id`: unique within the list, which gives its
+/// rows no IDs of their own, and still the paragraph's when older messages
+/// come in above it, as its part of a selection is kept under it.
+fn paragraph_key(id: &str, p: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (id, p).hash(&mut hasher);
+    hasher.finish()
 }
 
 fn run(piece: &Piece, fonts: &Fonts) -> TextRun {
