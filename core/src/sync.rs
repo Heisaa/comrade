@@ -226,6 +226,44 @@ pub async fn mark_read(
     store.call(move |c| store::set_last_read(c, &id, now)).await
 }
 
+/// Add your reaction to a message in Teams, or take it away.
+pub async fn react(
+    graph: &Graph,
+    chat_id: &str,
+    message_id: &str,
+    emoji: &str,
+    on: bool,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reaction<'a> {
+        reaction_type: &'a str,
+    }
+    let url = graph.urls.reaction(chat_id, message_id, on);
+    let result = graph
+        .post_no_content(
+            &url,
+            &Reaction {
+                reaction_type: emoji,
+            },
+        )
+        .await;
+    match (result, store::reaction_name(emoji)) {
+        // One an old client made may be known by its name ("like").
+        (Err(_), Some(name)) if !on => {
+            graph
+                .post_no_content(
+                    &url,
+                    &Reaction {
+                        reaction_type: name,
+                    },
+                )
+                .await
+        }
+        (result, _) => result,
+    }
+}
+
 /// Mark a chat unread for you, in Teams and in the cache: its newest
 /// message from someone else becomes unread, as in the official clients.
 pub async fn mark_unread(

@@ -61,6 +61,7 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    | u | Mark read or unread | Mark unread, back to the list | |
    | / | Search | Search | |
    | o | Links, files and images in the open chat | Same | |
+   | e / + | | React: pick a message | |
    | Tab | Write | Write | Scroll with j/k |
    | Esc / ← / h | | Back to the chat list | Back to the chat list (Esc) |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
@@ -72,8 +73,10 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    Alt+F, Alt+B; Ctrl+U undoes).
 
    The mouse works too: click a chat to open it, a search result to show it,
-   a link or an image to open it, and the messages or the compose box to
-   move there; the wheel scrolls the messages and goes through the lists.
+   a link or an image to open it, a reaction under a message to add yours
+   (or take it away), and the messages or the compose box to move there;
+   right-click a message to react to it. The wheel scrolls the messages and
+   goes through the lists.
    While comrade has the mouse, hold Shift to select text with it (most
    terminals; Option in iTerm2). `mouse = false` in the config leaves the
    mouse to the terminal.
@@ -89,8 +92,14 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    Messages show what they quote (on a line above, when they're replies),
    their reactions underneath ("👍 2  🎉 1", yours in the accent colour), and
    a red IMPORTANT! or URGENT! when the sender marked them so; an urgent
-   message's notification starts with "Urgent:". comrade can't react or send
-   either mark yet.
+   message's notification starts with "Urgent:". comrade can't send either
+   mark yet.
+
+   To react, press `e` (or `+`) in the messages: the newest message on screen
+   gets a bar beside it and Teams' six reactions appear under the messages,
+   numbered. ↑↓ pick another message, 1 to 6 react (or take a reaction of
+   yours away, shown in the accent colour), and Esc cancels. Your reaction
+   shows at once, and goes again with an error if Teams refuses it.
 
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
@@ -155,7 +164,10 @@ message, if it's loaded. The terminal shows quotes too, on a line above the
 reply, but can't reply with one yet.
 
 Reactions sit under their message, each emoji with how many used it; point
-at one to see who. Yours are on a light wash of the accent colour. Messages
+at one to see who. Yours are on a light wash of the accent colour, and
+clicking one adds yours or takes it away. To react to a message, point at it
+and pick one of Teams' six reactions next to Reply, or right-click it.
+Messages
 the sender marked important or urgent say so in red next to their time.
 
 Select message text with the mouse (drag, or double-click a word,
@@ -242,6 +254,7 @@ write = ["i", "tab", "shift+tab"]
 mark_unread = ["u"]
 find = ["/"]                         # open the search
 open_link = ["o"]                    # list the open chat's links, files and images
+react = ["e", "+"]                   # pick a message to react to
 
 [keys.compose]          # while writing
 send = ["enter"]
@@ -262,6 +275,11 @@ messages = ["tab"]
 up = ["up", "k", "ctrl+p"]
 down = ["down", "j", "ctrl+n"]
 open = ["enter", "o"]
+close = ["esc", "q"]
+
+[keys.pick]             # picking a message to react to; 1 to 6 react
+older = ["up", "k"]
+newer = ["down", "j"]
 close = ["esc", "q"]
 
 [keys.gui]              # the desktop window; the terminal doesn't read it

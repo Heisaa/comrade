@@ -152,6 +152,18 @@ impl Urls {
         format!("{}{}/replyWithQuote", self.base, messages_path(chat_id))
     }
 
+    /// Add your reaction to a message (`setReaction`), or take it away
+    /// (`unsetReaction`).
+    pub fn reaction(&self, chat_id: &str, message_id: &str, on: bool) -> String {
+        let action = if on { "setReaction" } else { "unsetReaction" };
+        format!(
+            "{}{}/{}/{action}",
+            self.base,
+            messages_path(chat_id),
+            segment(message_id)
+        )
+    }
+
     pub fn mark_read(&self, chat_id: &str) -> String {
         format!(
             "{}/chats/{}/markChatReadForUser",
@@ -346,6 +358,14 @@ mod tests {
         assert_eq!(
             urls().mark_read(CHAT),
             format!("{B}/chats/{CHAT}/markChatReadForUser")
+        );
+        assert_eq!(
+            urls().reaction(CHAT, "1615971548136", true),
+            format!("{B}/chats/{CHAT}/messages/1615971548136/setReaction")
+        );
+        assert_eq!(
+            urls().reaction(CHAT, "1615971548136", false),
+            format!("{B}/chats/{CHAT}/messages/1615971548136/unsetReaction")
         );
         assert_eq!(
             urls().mark_unread(CHAT),

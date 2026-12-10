@@ -60,6 +60,9 @@ pub struct KeyBindings {
     /// `[keys.links]`
     #[serde(default)]
     pub links: BTreeMap<String, KeyList>,
+    /// `[keys.pick]`: picking a message to react to.
+    #[serde(default)]
+    pub pick: BTreeMap<String, KeyList>,
     /// `[keys.gui]`: the desktop window's, which the terminal doesn't read.
     #[serde(default)]
     pub gui: BTreeMap<String, KeyList>,

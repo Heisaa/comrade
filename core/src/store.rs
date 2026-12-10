@@ -395,21 +395,37 @@ pub struct ReactionRow {
     pub user_id: Option<String>,
 }
 
+/// The reactions old clients sent by name, and the emoji they're kept as.
+const NAMED_REACTIONS: [(&str, &str); 6] = [
+    ("like", "👍"),
+    ("heart", "❤️"),
+    ("laugh", "😆"),
+    ("surprised", "😮"),
+    ("sad", "😢"),
+    ("angry", "😡"),
+];
+
+/// The name an old client gave this reaction, if it had one.
+pub fn reaction_name(emoji: &str) -> Option<&'static str> {
+    NAMED_REACTIONS
+        .iter()
+        .find(|(_, e)| *e == emoji)
+        .map(|(name, _)| *name)
+}
+
 impl ReactionRow {
     fn from_graph(r: &crate::graph::models::Reaction) -> Self {
-        let emoji = match r.reaction_type.as_str() {
-            "like" => "👍".to_owned(),
-            "heart" => "❤️".to_owned(),
-            "laugh" => "😆".to_owned(),
-            "surprised" => "😮".to_owned(),
-            "sad" => "😢".to_owned(),
-            "angry" => "😡".to_owned(),
-            "custom" => r
+        let named = NAMED_REACTIONS
+            .iter()
+            .find(|(name, _)| *name == r.reaction_type);
+        let emoji = match (named, r.reaction_type.as_str()) {
+            (Some((_, emoji)), _) => (*emoji).to_owned(),
+            (None, "custom") => r
                 .display_name
                 .clone()
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| "custom".to_owned()),
-            emoji => emoji.to_owned(),
+            (None, emoji) => emoji.to_owned(),
         };
         Self {
             emoji,
@@ -853,6 +869,41 @@ pub fn messages_before(
 }
 
 /// One message, if it's cached.
+/// Add your reaction to a cached message, or take it away. Whether that
+/// changed anything (it may be there already, or gone).
+pub fn set_my_reaction(
+    conn: &Connection,
+    chat_id: &str,
+    message_id: &str,
+    user_id: &str,
+    emoji: &str,
+    on: bool,
+) -> Result<bool> {
+    let Some(row) = message(conn, chat_id, message_id)? else {
+        return Ok(false);
+    };
+    let mut reactions = row.reactions;
+    let mine = |r: &ReactionRow| r.emoji == emoji && r.user_id.as_deref() == Some(user_id);
+    if reactions.iter().any(mine) == on {
+        return Ok(false);
+    }
+    if on {
+        reactions.push(ReactionRow {
+            emoji: emoji.to_owned(),
+            user_id: Some(user_id.to_owned()),
+        });
+    } else {
+        reactions.retain(|r| !mine(r));
+    }
+    let json = (!reactions.is_empty())
+        .then(|| serde_json::to_string(&reactions).expect("reactions serialize"));
+    conn.execute(
+        "UPDATE messages SET reactions = ?3 WHERE chat_id = ?1 AND id = ?2",
+        params![chat_id, message_id, json],
+    )?;
+    Ok(true)
+}
+
 pub fn message(conn: &Connection, chat_id: &str, id: &str) -> Result<Option<MessageRow>> {
     let mut stmt = conn.prepare_cached("SELECT * FROM messages WHERE chat_id = ?1 AND id = ?2")?;
     Ok(stmt

@@ -65,6 +65,14 @@ pub enum Command {
     /// already: Teams' own, and GIFs from Giphy. Answered with
     /// [`Event::ImageFetched`].
     FetchImage { url: String },
+    /// Add your reaction to a message (`on`), or take it away. It shows at
+    /// once, and goes again if Teams refuses (with [`Event::Error`]).
+    React {
+        chat_id: String,
+        message_id: String,
+        emoji: String,
+        on: bool,
+    },
     /// Send a plain-text message. `local_id` comes back in
     /// [`Event::Sent`]. Messages are sent one at a time, in order.
     Send {
@@ -412,6 +420,16 @@ enum Done {
         chat_id: String,
         result: Result<bool>,
     },
+    /// Reacted, or took a reaction away; `shown` if the cache changed at
+    /// once (and so must change back if it failed).
+    Reacted {
+        chat_id: String,
+        message_id: String,
+        emoji: String,
+        on: bool,
+        shown: bool,
+        result: Result<()>,
+    },
     /// Marked read, or unread.
     Marked {
         chat_id: String,
@@ -557,6 +575,12 @@ impl Core {
                 });
                 self.send_next();
             }
+            Command::React {
+                chat_id,
+                message_id,
+                emoji,
+                on,
+            } => self.react(chat_id, message_id, emoji, on).await,
             Command::MarkRead { chat_id } => self.mark(chat_id, false).await,
             Command::MarkUnread { chat_id } => self.mark(chat_id, true).await,
             Command::Open { url } => self.open_url(url),
@@ -733,6 +757,29 @@ impl Core {
                 }
                 self.send_next();
             }
+            Done::Reacted {
+                chat_id,
+                message_id,
+                emoji,
+                on,
+                shown,
+                result: Err(e),
+            } => {
+                tracing::warn!(chat = chat_id, message_id, "reacting failed: {e}");
+                if shown {
+                    self.show_my_reaction(&chat_id, &message_id, &emoji, !on)
+                        .await;
+                }
+                let what = if on {
+                    "react"
+                } else {
+                    "take your reaction away"
+                };
+                self.emit(Event::Error(format!("Couldn't {what}: {e}")));
+                self.report(&e);
+            }
+            // Teams' change notification brings the rest.
+            Done::Reacted { .. } => {}
             Done::Marked {
                 chat_id,
                 unread,
@@ -977,6 +1024,59 @@ impl Core {
         }
     }
 
+    /// React in the cache at once, so it shows, and then in Teams.
+    async fn react(&mut self, chat_id: String, message_id: String, emoji: String, on: bool) {
+        let shown = self
+            .show_my_reaction(&chat_id, &message_id, &emoji, on)
+            .await;
+        let (graph, _, _, done) = self.task_parts();
+        tokio::spawn(async move {
+            let result = sync::react(&graph, &chat_id, &message_id, &emoji, on).await;
+            let _ = done.send(Done::Reacted {
+                chat_id,
+                message_id,
+                emoji,
+                on,
+                shown,
+                result,
+            });
+        });
+    }
+
+    /// Your reaction in the cached message, shown if the chat is open.
+    /// Whether that changed anything.
+    async fn show_my_reaction(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        emoji: &str,
+        on: bool,
+    ) -> bool {
+        let (chat, id, me, e) = (
+            chat_id.to_owned(),
+            message_id.to_owned(),
+            self.me.clone(),
+            emoji.to_owned(),
+        );
+        let changed = self
+            .store
+            .call(move |c| store::set_my_reaction(c, &chat, &id, &me, &e, on))
+            .await;
+        match changed {
+            Ok(true) => {
+                if self.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+                    self.emit_messages().await;
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!("caching a reaction failed: {e}");
+                false
+            }
+        }
+    }
+
     /// Mark a chat read or unread, in Teams and then in the cache.
     async fn mark(&mut self, chat_id: String, unread: bool) {
         let tenant = self
@@ -1017,6 +1117,22 @@ impl Core {
             self.done_tx.clone(),
         )
     }
+}
+
+/// Teams' quick reactions, offered first, with their names.
+pub const QUICK_REACTIONS: [(&str, &str); 6] = [
+    ("👍", "Like"),
+    ("❤️", "Heart"),
+    ("😆", "Laugh"),
+    ("😮", "Surprised"),
+    ("😢", "Sad"),
+    ("😡", "Angry"),
+];
+
+/// Whether you can react with this: an emoji, not the name of a custom
+/// reaction (those are kept by name, which Graph doesn't take back).
+pub fn can_react_with(emoji: &str) -> bool {
+    !emoji.is_empty() && !emoji.chars().any(char::is_alphabetic)
 }
 
 /// Longest notification body, in characters.
@@ -1884,6 +2000,163 @@ mod tests {
                 summary("🎉", &["Someone", "Someone"], false),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reacts_at_once_and_takes_it_back_if_teams_refuses() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            let Some(action) = path.strip_prefix(&format!("/v1.0/chats/{GROUP}/messages/1/"))
+            else {
+                return Reply::json(200, r#"{"value":[]}"#);
+            };
+            let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            let emoji = body["reactionType"].as_str().unwrap().to_owned();
+            seen.lock().unwrap().push(format!("{action} {emoji}"));
+            match (action, emoji.as_str()) {
+                ("setReaction", "🎉") => Reply::status(403),
+                // As Graph might know one an old client made.
+                ("unsetReaction", "❤️") => Reply::status(404),
+                _ => Reply::status(204),
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .call(|c| {
+                store::upsert_chat(
+                    c,
+                    &store::ChatRow {
+                        id: GROUP.into(),
+                        chat_type: crate::graph::models::ChatType::Group,
+                        topic: Some("Release planning".into()),
+                        last_message_at: None,
+                        last_read_at: None,
+                    },
+                )?;
+                store::upsert_messages(
+                    c,
+                    &[MessageRow {
+                        chat_id: GROUP.into(),
+                        id: "1".into(),
+                        message_type: "message".into(),
+                        sender: crate::graph::models::Sender::User {
+                            id: Some("u2".into()),
+                            name: Some("Robin Kline".into()),
+                        },
+                        created_at: 1,
+                        modified_at: 1,
+                        edited_at: None,
+                        deleted_at: None,
+                        reply_to_id: None,
+                        body_html: "<p>ship it?</p>".into(),
+                        body_text: "ship it?".into(),
+                        attachments: Vec::new(),
+                        event_detail: None,
+                        mentions: Vec::new(),
+                        importance: Default::default(),
+                        reactions: vec![store::ReactionRow {
+                            emoji: "❤️".into(),
+                            user_id: Some(ME.into()),
+                        }],
+                    }],
+                )
+            })
+            .await
+            .unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+            },
+        );
+        api.send(Command::OpenChat {
+            chat_id: GROUP.into(),
+        });
+        // Each time the messages show, the reactions you've made.
+        let mine = |e: &Event| match e {
+            Event::Messages(m) => m.messages.first().map(|m| {
+                m.reactions
+                    .iter()
+                    .filter(|r| r.mine)
+                    .map(|r| r.emoji.clone())
+                    .collect::<Vec<_>>()
+            }),
+            _ => None,
+        };
+        next(&mut events, "messages", |e| mine(e).is_some()).await;
+        let react = |emoji: &str, on| Command::React {
+            chat_id: GROUP.into(),
+            message_id: "1".into(),
+            emoji: emoji.into(),
+            on,
+        };
+
+        api.send(react("👍", true));
+        next(&mut events, "👍 shown", |e| {
+            mine(e) == Some(vec!["❤️".into(), "👍".into()])
+        })
+        .await;
+
+        // Refused: shown, then taken back, and said so.
+        api.send(react("🎉", true));
+        next(&mut events, "🎉 shown", |e| {
+            mine(e).is_some_and(|m| m.contains(&"🎉".to_owned()))
+        })
+        .await;
+        let mut error = None;
+        next(&mut events, "🎉 gone", |e| {
+            if let Event::Error(text) = e {
+                error = Some(text.clone());
+            }
+            error.is_some() && mine(e) == Some(vec!["❤️".into(), "👍".into()])
+        })
+        .await;
+        assert!(error.unwrap().starts_with("Couldn't react"));
+
+        // An old client's ❤️ is "heart" to Graph, maybe.
+        api.send(react("❤️", false));
+        next(&mut events, "❤️ gone", |e| {
+            mine(e) == Some(vec!["👍".into()])
+        })
+        .await;
+        api.send(react("👍", false));
+        next(&mut events, "👍 gone", |e| mine(e) == Some(vec![])).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Error(_))),
+            "only 🎉 failed"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "setReaction 👍",
+                "setReaction 🎉",
+                "unsetReaction ❤️",
+                "unsetReaction heart",
+                "unsetReaction 👍",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_you_can_react_with() {
+        assert!(QUICK_REACTIONS.iter().all(|(e, _)| can_react_with(e)));
+        assert!(can_react_with("🎉"));
+        assert!(can_react_with("👍🏽"));
+        assert!(!can_react_with("custom"));
+        assert!(!can_react_with("パーティー"));
+        assert!(!can_react_with(""));
     }
 
     #[tokio::test]

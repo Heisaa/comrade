@@ -1,9 +1,10 @@
 //! Key bindings: what each key does where, from the defaults below and
 //! `[keys]` in the config file.
 //!
-//! Keys are bound to actions in four places: the chat list and messages
+//! Keys are bound to actions in five places: the chat list and messages
 //! (`[keys]`), the compose box (`[keys.compose]`), the search box
-//! (`[keys.search]`) and the list of links (`[keys.links]`). Naming an
+//! (`[keys.search]`), the list of links (`[keys.links]`) and picking a
+//! message to react to (`[keys.pick]`). Naming an
 //! action in the config replaces its default keys. Quit, refresh and redraw
 //! work everywhere; while you type in a box, only with their keys that
 //! don't type text (`ctrl+c`, not `q`).
@@ -36,6 +37,7 @@ pub enum Action {
     MarkUnread,
     Search,
     OpenLink,
+    React,
     // Compose box.
     Send,
     Newline,
@@ -54,6 +56,10 @@ pub enum Action {
     LinkDown,
     Follow,
     CloseLinks,
+    // Picking a message to react to.
+    PickOlder,
+    PickNewer,
+    CloseReact,
 }
 
 impl Action {
@@ -70,14 +76,17 @@ pub enum Context {
     Compose,
     Search,
     Links,
+    /// Picking a message to react to.
+    React,
 }
 
 impl Context {
-    const ALL: [Context; 4] = [
+    const ALL: [Context; 5] = [
         Context::Panes,
         Context::Compose,
         Context::Search,
         Context::Links,
+        Context::React,
     ];
 
     fn table(self) -> &'static str {
@@ -86,6 +95,7 @@ impl Context {
             Context::Compose => "[keys.compose]",
             Context::Search => "[keys.search]",
             Context::Links => "[keys.links]",
+            Context::React => "[keys.pick]",
         }
     }
 
@@ -95,6 +105,7 @@ impl Context {
             Context::Compose => COMPOSE,
             Context::Search => SEARCH,
             Context::Links => LINKS,
+            Context::React => REACT,
         }
     }
 
@@ -125,6 +136,8 @@ const PANES: &[(&str, Action, &[&str])] = &[
     // Not "search": that's the [keys.search] table.
     ("find", Action::Search, &["/"]),
     ("open_link", Action::OpenLink, &["o"]),
+    // Its keys are the [keys.pick] table.
+    ("react", Action::React, &["e", "+"]),
 ];
 
 const COMPOSE: &[(&str, Action, &[&str])] = &[
@@ -149,6 +162,13 @@ const LINKS: &[(&str, Action, &[&str])] = &[
     ("down", Action::LinkDown, &["down", "j", "ctrl+n"]),
     ("open", Action::Follow, &["enter", "o"]),
     ("close", Action::CloseLinks, &["esc", "q"]),
+];
+
+/// The digits 1 to 6 pick the reaction itself, and can't be bound.
+const REACT: &[(&str, Action, &[&str])] = &[
+    ("older", Action::PickOlder, &["up", "k"]),
+    ("newer", Action::PickNewer, &["down", "j"]),
+    ("close", Action::CloseReact, &["esc", "q"]),
 ];
 
 /// A key with its modifiers. Letters carry Shift in their case: `G`, not
@@ -334,6 +354,7 @@ impl Keymap {
                 Context::Compose => &config.compose,
                 Context::Search => &config.search,
                 Context::Links => &config.links,
+                Context::React => &config.pick,
             };
             map.add(context, overrides)?;
         }
@@ -366,6 +387,15 @@ impl Keymap {
             let mut keys = Vec::with_capacity(written.len());
             for text in written {
                 let key: Key = text.parse().map_err(|e| format!("{table} {name}: {e}"))?;
+                if context == Context::React
+                    && matches!(key.code, KeyCode::Char('1'..='6'))
+                    && !key.ctrl
+                    && !key.alt
+                {
+                    return Err(format!(
+                        "{table} {name}: {text:?} picks a reaction; use another key"
+                    ));
+                }
                 if context.types() && key.types_text() {
                     return Err(format!(
                         "{table} {name}: {text:?} would stop you typing it; use a key with ctrl or alt"
@@ -630,6 +660,16 @@ mod tests {
         assert_eq!(e, "[keys] find: \"ctrl+\" isn't a key");
         // Unbinding is fine.
         assert!(Keymap::new(&bindings(&[("find", &[])], &[])).is_ok());
+        // The digits pick reactions.
+        let mut config = KeyBindings::default();
+        config
+            .pick
+            .insert("older".into(), KeyList(vec!["1".into()]));
+        let e = Keymap::new(&config).unwrap_err();
+        assert_eq!(
+            e,
+            "[keys.pick] older: \"1\" picks a reaction; use another key"
+        );
     }
 
     /// The README lists every default; keep it true.
@@ -651,6 +691,7 @@ mod tests {
                 Context::Compose => keys["compose"].as_table().unwrap(),
                 Context::Search => keys["search"].as_table().unwrap(),
                 Context::Links => keys["links"].as_table().unwrap(),
+                Context::React => keys["pick"].as_table().unwrap(),
             };
             let listed: Vec<&String> = table.keys().filter(|k| table[*k].is_array()).collect();
             assert_eq!(

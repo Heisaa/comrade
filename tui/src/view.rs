@@ -7,7 +7,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, ApiOptions, ChatMessages, Command, Event, Message, SearchResult, SyncStatus,
+    Api, ApiOptions, ChatMessages, Command, Event, Message, QUICK_REACTIONS, SearchResult,
+    SyncStatus,
 };
 use comrade_core::html::{self, TargetKind};
 use comrade_core::notify::DesktopNotifier;
@@ -44,6 +45,8 @@ pub enum Focus {
     Search,
     /// The list of links, files and images, over the messages.
     Links,
+    /// Picking a message to react to.
+    React,
 }
 
 pub struct Ui {
@@ -76,6 +79,8 @@ pub struct Ui {
     pub images: Option<Images>,
     /// Where the last draw put things, for the mouse.
     pub areas: Areas,
+    /// The message you're picking to react to.
+    pub picking: Option<Picking>,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, Vec<String>>,
     notifier: Option<Arc<DesktopNotifier>>,
@@ -203,6 +208,22 @@ pub fn link_items(messages: &[Message]) -> Vec<LinkItem> {
         }
     }
     items
+}
+
+/// A message picked to react to, marked in the messages, with the quick
+/// reactions under them.
+pub struct Picking {
+    pub message_id: String,
+    /// Where you were.
+    back: Focus,
+}
+
+/// Messages you can react to (and reply to): not system events or
+/// deleted ones.
+fn reactable(m: &Message) -> bool {
+    m.row.message_type == "message"
+        && m.row.deleted_at.is_none()
+        && m.row.sender != comrade_core::graph::models::Sender::System
 }
 
 pub struct Pending {
@@ -447,6 +468,7 @@ impl Ui {
             redraw: false,
             images: None,
             areas: Areas::default(),
+            picking: None,
         }
     }
 
@@ -488,6 +510,13 @@ impl Ui {
                     open.at_start = at_start;
                     open.loading_older = loading_older;
                     open.version += 1;
+                    let gone = self
+                        .picking
+                        .as_ref()
+                        .is_some_and(|p| !open.messages.iter().any(|m| m.row.id == p.message_id));
+                    if gone {
+                        self.close_picking();
+                    }
                 }
             }
             Event::Sent {
@@ -597,8 +626,22 @@ impl Ui {
                 self.error = None;
                 self.click(at, api);
             }
+            // On a message: pick it to react to.
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(id) = self.message_at(at) {
+                    self.close_links();
+                    self.start_picking(Some(id));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The message drawn at `at`.
+    fn message_at(&self, at: Position) -> Option<String> {
+        let (line, _) = self.areas.message_lines?.line_at(at)?;
+        let rendered = self.open.as_ref()?.rendered.as_ref()?;
+        rendered.message_at(line).map(str::to_owned)
     }
 
     /// The wheel scrolls the messages, or moves through the list it's over.
@@ -630,6 +673,17 @@ impl Ui {
     fn click(&mut self, at: Position, api: &Api) {
         let areas = self.areas.clone();
         let over = |area: Option<ratatui::layout::Rect>| area.is_some_and(|a| a.contains(at));
+        if self.picking.is_some() {
+            // A reaction under the messages, another message, or away.
+            if let Some(index) = areas.picker.as_ref().and_then(|p| p.index_at(at)) {
+                self.react_with(index, api);
+            } else if let Some(id) = self.message_at(at) {
+                self.start_picking(Some(id));
+            } else if !over(areas.picker.as_ref().map(|p| p.area)) {
+                self.close_picking();
+            }
+            return;
+        }
         if let Some(links) = &mut self.links {
             match areas.link_list.and_then(|l| l.index_at(at)) {
                 Some(index) => {
@@ -670,6 +724,11 @@ impl Ui {
                     rendered.target_at(line, col)
                 });
             match target {
+                Some(Target::Reaction {
+                    message_id,
+                    emoji,
+                    on,
+                }) => self.react(message_id, emoji, on, api),
                 // Opening something leaves you where you were (writing,
                 // say).
                 Some(Target::Link(url)) => {
@@ -694,6 +753,7 @@ impl Ui {
             Focus::Compose => Context::Compose,
             Focus::Search => Context::Search,
             Focus::Links => Context::Links,
+            Focus::React => Context::React,
             Focus::Chats | Focus::Messages => Context::Panes,
         };
         let Some(action) = self.keys.action(context, &key) else {
@@ -702,6 +762,16 @@ impl Ui {
                     self.compose.input(key);
                 }
                 Focus::Search => self.search_typing(key, api),
+                // 1 to 6: the quick reactions.
+                Focus::React => {
+                    if let KeyCode::Char(digit @ '1'..='6') = key.code
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        self.react_with(usize::from(digit as u8 - b'1'), api);
+                    }
+                }
                 Focus::Chats | Focus::Messages | Focus::Links => {}
             }
             return;
@@ -716,6 +786,7 @@ impl Ui {
                 Focus::Compose => self.compose_action(action, api),
                 Focus::Search => self.search_action(action, api),
                 Focus::Links => self.links_action(action, api),
+                Focus::React => self.pick_action(action),
             },
         }
     }
@@ -780,6 +851,101 @@ impl Ui {
         }
     }
 
+    /// Pick a message to react to: this one, or the newest you can see.
+    fn start_picking(&mut self, message_id: Option<String>) {
+        let Some(open) = &self.open else { return };
+        let can = |id: &str| open.messages.iter().any(|m| m.row.id == id && reactable(m));
+        let id = match message_id {
+            Some(id) => Some(id).filter(|id| can(id)),
+            None => {
+                // The last message starting on screen, else the newest.
+                let bottom = self.areas.message_lines.and_then(|l| l.last_line());
+                let rendered = open.rendered.as_ref();
+                let on_screen = rendered.zip(bottom).and_then(|(rendered, bottom)| {
+                    rendered
+                        .starts()
+                        .iter()
+                        .rev()
+                        .filter(|(_, first)| *first <= bottom)
+                        .map(|(id, _)| id.clone())
+                        .find(|id| can(id))
+                });
+                on_screen.or_else(|| {
+                    let newest = open.messages.iter().rev().find(|m| reactable(m));
+                    newest.map(|m| m.row.id.clone())
+                })
+            }
+        };
+        let Some(message_id) = id else { return };
+        let back = match &self.picking {
+            Some(picking) => picking.back,
+            None => self.focus,
+        };
+        self.picking = Some(Picking { message_id, back });
+        self.focus = Focus::React;
+    }
+
+    fn pick_action(&mut self, action: Action) {
+        let (Some(open), Some(picking)) = (&self.open, &mut self.picking) else {
+            return;
+        };
+        let reactable: Vec<&str> = open
+            .messages
+            .iter()
+            .filter(|m| reactable(m))
+            .map(|m| m.row.id.as_str())
+            .collect();
+        let at = reactable.iter().position(|id| *id == picking.message_id);
+        let to = match (action, at) {
+            (Action::PickOlder, Some(at)) => at.checked_sub(1),
+            (Action::PickNewer, Some(at)) => Some(at + 1),
+            (Action::CloseReact, _) => {
+                self.close_picking();
+                return;
+            }
+            _ => None,
+        };
+        if let Some(id) = to.and_then(|to| reactable.get(to)) {
+            picking.message_id = (*id).to_owned();
+        }
+    }
+
+    /// React to the picked message with the `index`th quick reaction, or
+    /// take it away if you had.
+    fn react_with(&mut self, index: usize, api: &Api) {
+        let (Some(open), Some(picking)) = (&self.open, &self.picking) else {
+            return;
+        };
+        let Some(&(emoji, _)) = QUICK_REACTIONS.get(index) else {
+            return;
+        };
+        let mine = open
+            .messages
+            .iter()
+            .find(|m| m.row.id == picking.message_id)
+            .is_some_and(|m| m.reactions.iter().any(|r| r.mine && r.emoji == emoji));
+        let message_id = picking.message_id.clone();
+        self.close_picking();
+        self.react(message_id, emoji.to_owned(), !mine, api);
+    }
+
+    /// Add your reaction to a message in the open chat, or take it away.
+    fn react(&mut self, message_id: String, emoji: String, on: bool, api: &Api) {
+        let Some(open) = &self.open else { return };
+        api.send(Command::React {
+            chat_id: open.id.clone(),
+            message_id,
+            emoji,
+            on,
+        });
+    }
+
+    fn close_picking(&mut self) {
+        if let Some(picking) = self.picking.take() {
+            self.focus = picking.back;
+        }
+    }
+
     fn close_links(&mut self) {
         if let Some(links) = self.links.take() {
             self.focus = links.back;
@@ -835,6 +1001,7 @@ impl Ui {
         match action {
             Action::Back => self.focus = self.left_pane(),
             Action::Open if self.open.is_some() => self.focus = Focus::Compose,
+            Action::React => self.start_picking(None),
             // Mark unread and step away, or looking at the chat would
             // mark it read again.
             Action::MarkUnread => {
@@ -887,6 +1054,7 @@ impl Ui {
     fn open_chat(&mut self, id: String, message: Option<String>, api: &Api) {
         let switching = self.open.as_ref().is_none_or(|o| o.id != id);
         if switching {
+            self.picking = None;
             // Keep what you were writing in the chat you leave.
             if let Some(old) = &self.open
                 && !self.compose.is_empty()
@@ -1458,6 +1626,126 @@ mod tests {
             "b",
             "the click only closed it"
         );
+    }
+
+    #[tokio::test]
+    async fn react_by_picking_a_message() {
+        use comrade_core::api::Reactions;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+
+        let _ = crate::LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let (api, mut sent) = Api::detached();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut draw = |ui: &mut Ui| {
+            terminal.draw(|f| draw::draw(f, ui)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let rows = |buffer: &Buffer| -> Vec<String> {
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol().to_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        let find = |buffer: &Buffer, text: &str| {
+            rows(buffer)
+                .iter()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    let x = row.find(text)?;
+                    Some((row[..x].chars().count() as u16, y as u16))
+                })
+                .unwrap_or_else(|| panic!("{text:?} isn't drawn"))
+        };
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let picked = |ui: &Ui| ui.picking.as_ref().map(|p| p.message_id.clone());
+        let react = |id: &str, emoji: &str, on| Command::React {
+            chat_id: "a".into(),
+            message_id: id.into(),
+            emoji: emoji.into(),
+            on,
+        };
+
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        let chat = ui.open.as_mut().unwrap();
+        chat.messages = vec![
+            message("1", 1_000, false, "<p>first</p>"),
+            message("2", 2_000, true, "<p>second</p>"),
+            message("3", 3_000, false, "<p>third</p>"),
+        ];
+        chat.messages[1].reactions = vec![Reactions {
+            emoji: "👍".into(),
+            names: vec!["You".into()],
+            mine: true,
+        }];
+        chat.version += 1;
+        ui.focus = Focus::Messages;
+        draw(&mut ui);
+        while sent.try_recv().is_ok() {}
+
+        // e picks the newest message on screen, with the reactions under
+        // the messages and a bar beside it.
+        ui.on_key(key('e'), &api);
+        assert_eq!((ui.focus, picked(&ui)), (Focus::React, Some("3".into())));
+        let buffer = draw(&mut ui);
+        let shown = rows(&buffer);
+        assert!(
+            shown.iter().any(|r| r.contains("React  1 👍")),
+            "{shown:#?}"
+        );
+        let third = shown.iter().find(|r| r.contains("third")).unwrap();
+        assert!(third.contains('▎'), "{shown:#?}");
+        let first = shown.iter().find(|r| r.contains("first")).unwrap();
+        assert!(!first.contains('▎'));
+
+        // Older; 1 takes your 👍 away there, and you're back.
+        ui.on_key(key('k'), &api);
+        ui.on_key(key('k'), &api);
+        ui.on_key(key('j'), &api);
+        assert_eq!(picked(&ui), Some("2".into()));
+        ui.on_key(key('1'), &api);
+        assert_eq!(sent.try_recv().unwrap(), react("2", "👍", false));
+        assert_eq!((ui.focus, picked(&ui)), (Focus::Messages, None));
+        ui.on_key(key('+'), &api);
+        ui.on_key(key('2'), &api);
+        assert_eq!(sent.try_recv().unwrap(), react("3", "❤️", true));
+        // Esc: nothing.
+        ui.on_key(key('e'), &api);
+        ui.on_key(KeyEvent::from(KeyCode::Esc), &api);
+        assert_eq!((ui.focus, picked(&ui)), (Focus::Messages, None));
+        assert!(sent.try_recv().is_err());
+
+        // The mouse: right-click a message to pick it, then a reaction.
+        let mouse = |kind, (column, row)| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let buffer = draw(&mut ui);
+        let right = MouseEventKind::Down(MouseButton::Right);
+        let left = MouseEventKind::Down(MouseButton::Left);
+        ui.on_mouse(mouse(right, find(&buffer, "first")), &api);
+        assert_eq!((ui.focus, picked(&ui)), (Focus::React, Some("1".into())));
+        draw(&mut ui);
+        let picker = ui.areas.picker.clone().unwrap();
+        let x = (picker.area.x..picker.area.right())
+            .find(|&x| picker.index_at(Position::new(x, picker.area.y)) == Some(2))
+            .unwrap();
+        ui.on_mouse(mouse(left, (x, picker.area.y)), &api);
+        assert_eq!(sent.try_recv().unwrap(), react("1", "😆", true));
+        assert_eq!(ui.focus, Focus::Messages);
+
+        // A click on a reaction under a message: yours goes.
+        let buffer = draw(&mut ui);
+        ui.on_mouse(mouse(left, find(&buffer, "👍")), &api);
+        assert_eq!(sent.try_recv().unwrap(), react("2", "👍", false));
     }
 
     #[tokio::test]

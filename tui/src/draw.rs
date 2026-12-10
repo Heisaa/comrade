@@ -3,7 +3,9 @@
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
 
-use comrade_core::api::{Message, Quoted, Reactions, SearchResult, SyncStatus};
+use comrade_core::api::{
+    Message, QUICK_REACTIONS, Quoted, Reactions, SearchResult, SyncStatus, can_react_with,
+};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
 use comrade_core::open::web_url;
@@ -57,6 +59,28 @@ pub struct Areas {
     /// The list of links over the messages, and its items.
     pub links: Option<Rect>,
     pub link_list: Option<ListArea>,
+    /// The quick reactions under the messages, while you pick one.
+    pub picker: Option<Picker>,
+}
+
+/// The quick reactions' line, and the columns of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picker {
+    pub area: Rect,
+    /// From and to (exclusive), by reaction.
+    spots: Vec<(u16, u16)>,
+}
+
+impl Picker {
+    /// The quick reaction drawn at `at`.
+    pub fn index_at(&self, at: Position) -> Option<usize> {
+        if !self.area.contains(at) {
+            return None;
+        }
+        self.spots
+            .iter()
+            .position(|&(from, to)| (from..to).contains(&at.x))
+    }
 }
 
 /// A drawn list: which item each row shows.
@@ -105,6 +129,11 @@ impl MessageLines {
         let line = (self.start + usize::from(at.y - self.area.y)).checked_sub(1)?;
         Some((line, usize::from(at.x - self.area.x)))
     }
+
+    /// The last rendered line drawn.
+    pub fn last_line(&self) -> Option<usize> {
+        (self.start + usize::from(self.area.height)).checked_sub(2)
+    }
 }
 
 /// Something in the messages that a click opens.
@@ -112,6 +141,33 @@ impl MessageLines {
 pub enum Target {
     Link(String),
     Image(String),
+    /// A reaction under a message: add yours (`on`), or take it away.
+    Reaction {
+        message_id: String,
+        emoji: String,
+        on: bool,
+    },
+}
+
+/// A reaction under a message, among the rendered lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReactionSpot {
+    line: usize,
+    col: usize,
+    width: usize,
+    message_id: String,
+    emoji: String,
+    mine: bool,
+}
+
+/// Messages as lines, and where things are in them.
+struct Content {
+    lines: Vec<Line<'static>>,
+    /// Each message's first line.
+    starts: Vec<(String, usize)>,
+    links: Vec<LineLink>,
+    images: Vec<ImageSlot>,
+    reactions: Vec<ReactionSpot>,
 }
 
 /// Message lines for one width and one version of the messages.
@@ -127,6 +183,7 @@ pub struct Rendered {
     /// The images' layout these lines were made with.
     layout: u64,
     images: Vec<ImageSlot>,
+    reactions: Vec<ReactionSpot>,
 }
 
 /// The rows an image is drawn in, among the rendered lines; or where its
@@ -142,8 +199,39 @@ pub struct ImageSlot {
 }
 
 impl Rendered {
-    /// The link or image at column `col` of rendered line `line`.
+    /// Each message's first line, oldest first.
+    pub fn starts(&self) -> &[(String, usize)] {
+        &self.starts
+    }
+
+    /// The message rendered line `line` belongs to (a gap above one
+    /// belongs to the one before).
+    pub fn message_at(&self, line: usize) -> Option<&str> {
+        let after = self.starts.partition_point(|(_, first)| *first <= line);
+        after.checked_sub(1).map(|i| self.starts[i].0.as_str())
+    }
+
+    /// The lines of a message: its first, and the next message's.
+    fn lines_of(&self, id: &str) -> Option<(usize, usize)> {
+        let i = self.starts.iter().position(|(m, _)| m == id)?;
+        let end = self.starts.get(i + 1).map_or(self.lines.len(), |s| s.1);
+        Some((self.starts[i].1, end))
+    }
+
+    /// The link, image or reaction at column `col` of rendered line
+    /// `line`.
     pub fn target_at(&self, line: usize, col: usize) -> Option<Target> {
+        let reaction = self
+            .reactions
+            .iter()
+            .find(|r| r.line == line && (r.col..r.col + r.width).contains(&col));
+        if let Some(r) = reaction {
+            return Some(Target::Reaction {
+                message_id: r.message_id.clone(),
+                emoji: r.emoji.clone(),
+                on: !r.mine,
+            });
+        }
         let link = self
             .links
             .iter()
@@ -183,7 +271,9 @@ pub fn draw(frame: &mut Frame, ui: &mut Ui) {
         match ui.focus {
             Focus::Chats => draw_chats(frame, main, ui),
             Focus::Search => draw_search(frame, main, ui),
-            Focus::Messages | Focus::Compose | Focus::Links => draw_messages(frame, main, ui),
+            Focus::Messages | Focus::Compose | Focus::Links | Focus::React => {
+                draw_messages(frame, main, ui)
+            }
         }
         main
     } else {
@@ -565,6 +655,17 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ui.areas.compose = Some(compose);
         inner = messages;
     }
+    // Picking a message to react to: the reactions on a line of their own
+    // under the messages.
+    let picked = ui.picking.as_ref().map(|p| p.message_id.clone());
+    if let Some(id) = &picked
+        && inner.height > 2
+    {
+        let [messages, line] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+        draw_picker(frame, line, ui, id);
+        inner = messages;
+    }
     let height = usize::from(inner.height);
     ui.page_height = height;
     let pending: Vec<Line> = ui
@@ -596,17 +697,25 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         return;
     };
 
+    // The picked message gets the bar a search hit has, while it's picked.
+    let highlight = picked.clone().or_else(|| open.highlight.clone());
     let stale = open.rendered.as_ref().is_none_or(|r| {
         r.width != inner.width
             || r.version != open.version
-            || r.highlight != open.highlight
+            || r.highlight != highlight
             || r.layout != layout
     });
     if stale {
-        let (lines, starts, links, slots) = render_with_images(
+        let Content {
+            lines,
+            starts,
+            links,
+            images: slots,
+            reactions,
+        } = render_with_images(
             &open.messages,
             usize::from(inner.width),
-            open.highlight.as_deref(),
+            highlight.as_deref(),
             images.as_deref(),
         );
         let oldest_id = open.messages.first().map(|m| m.row.id.clone());
@@ -624,13 +733,14 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         open.rendered = Some(Rendered {
             width: inner.width,
             version: open.version,
-            highlight: open.highlight.clone(),
+            highlight,
             oldest_id,
             lines,
             starts,
             links,
             layout,
             images: slots,
+            reactions,
         });
     }
     let Some(rendered) = &open.rendered else {
@@ -645,6 +755,19 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         let first_visible = (line + 1).saturating_sub(2);
         open.scroll = total.saturating_sub(height + first_visible);
         open.jump_to = None;
+    }
+    // The picked message in view: as little scrolling as it takes.
+    if let Some((first, end)) = picked.as_deref().and_then(|id| rendered.lines_of(id))
+        && total > height
+    {
+        // Drawn lines are rendered ones + 1 (the line above them).
+        let (first, end) = (first + 1, end + 1);
+        let mut top = total - height - open.scroll.min(total - height);
+        if end > top + height {
+            top = end - height;
+        }
+        top = top.min(first);
+        open.scroll = total - height - top.min(total - height);
     }
 
     let top = if open.at_start {
@@ -719,6 +842,52 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             }
         }
     }
+}
+
+/// The quick reactions, numbered, for the picked message; yours in the
+/// accent, as choosing one again takes it away.
+fn draw_picker(frame: &mut Frame, area: Rect, ui: &mut Ui, message_id: &str) {
+    let mine: Vec<&str> = ui
+        .open
+        .as_ref()
+        .and_then(|open| open.messages.iter().find(|m| m.row.id == message_id))
+        .map(|m| {
+            m.reactions
+                .iter()
+                .filter(|r| r.mine)
+                .map(|r| r.emoji.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut spans = vec![Span::styled(" React ", Style::new().dim())];
+    let mut x = area.x + 7;
+    let mut spots = Vec::new();
+    for (i, (emoji, _)) in QUICK_REACTIONS.iter().enumerate() {
+        let text = format!(" {} {emoji} ", i + 1);
+        let width = u16::try_from(text.width()).unwrap_or(0);
+        spots.push((x, x + width));
+        x += width;
+        let style = if mine.contains(emoji) {
+            Style::new().fg(Color::Black).bg(ACCENT)
+        } else {
+            Style::new()
+        };
+        spans.push(Span::styled(text, style));
+    }
+    let keys = &ui.keys;
+    let parts: Vec<String> = [
+        keys.pair(Context::React, Action::PickOlder, Action::PickNewer)
+            .map(|k| format!("{k} message")),
+        keys.first(Context::React, Action::CloseReact)
+            .map(|k| format!("{k} cancel")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let help = parts.join("  ");
+    spans.push(Span::styled(format!("  {help}"), Style::new().dim()));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    ui.areas.picker = Some(Picker { area, spots });
 }
 
 /// Make a link's cells an OSC 8 hyperlink. Each cell carries the codes
@@ -827,24 +996,18 @@ pub fn render_messages(
     width: usize,
     highlight: Option<&str>,
 ) -> (Vec<Line<'static>>, Vec<(String, usize)>, Vec<LineLink>) {
-    let rendered = render_with_images(messages, width, highlight, None);
-    (rendered.0, rendered.1, rendered.2)
+    let content = render_with_images(messages, width, highlight, None);
+    (content.lines, content.starts, content.links)
 }
 
 /// [`render_messages`], with rows left for images when the terminal can
 /// draw them, and where those rows are.
-#[allow(clippy::type_complexity)]
 fn render_with_images(
     messages: &[Message],
     width: usize,
     highlight: Option<&str>,
     images: Option<&Images>,
-) -> (
-    Vec<Line<'static>>,
-    Vec<(String, usize)>,
-    Vec<LineLink>,
-    Vec<ImageSlot>,
-) {
+) -> Content {
     let today = today();
     let body_width = width.saturating_sub(INDENT).max(10);
     let indent = || Span::raw(" ".repeat(INDENT));
@@ -852,6 +1015,7 @@ fn render_with_images(
     let mut starts = Vec::with_capacity(messages.len());
     let mut links = Vec::new();
     let mut slots = Vec::new();
+    let mut reactions = Vec::new();
     let mut prev: Option<&Message> = None;
     let mut finish = |lines: &mut Vec<Line<'static>>, row: &MessageRow, first: usize| {
         starts.push((row.id.clone(), first));
@@ -1048,13 +1212,36 @@ fn render_with_images(
                     .push(Span::styled(" (edited)", Style::new().dim()));
             }
             if !m.reactions.is_empty() {
-                lines.push(reaction_line(&m.reactions));
+                let line = reaction_line(&m.reactions);
+                // Each "👍 2" after the indent, two columns apart.
+                let mut col = INDENT;
+                for (span, r) in line.spans.iter().skip(1).step_by(2).zip(&m.reactions) {
+                    let width = span.content.width();
+                    if can_react_with(&r.emoji) {
+                        reactions.push(ReactionSpot {
+                            line: lines.len(),
+                            col,
+                            width,
+                            message_id: row.id.clone(),
+                            emoji: r.emoji.clone(),
+                            mine: r.mine,
+                        });
+                    }
+                    col += width + 2;
+                }
+                lines.push(line);
             }
         }
         finish(&mut lines, row, first);
         prev = Some(m);
     }
-    (lines, starts, links, slots)
+    Content {
+        lines,
+        starts,
+        links,
+        images: slots,
+        reactions,
+    }
 }
 
 /// A message's reactions, under it: "👍 2  🎉 1", yours in the accent.
@@ -1281,6 +1468,7 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (scroll(), "scroll"),
             (first(panes, Action::Write), "write"),
             (first(panes, Action::OpenLink), "links"),
+            (first(panes, Action::React), "react"),
             (first(panes, Action::MarkUnread), "unread"),
             (first(panes, Action::Back), "chats"),
         ],
@@ -1307,6 +1495,14 @@ fn status_hints(keys: &Keymap, focus: Focus) -> String {
             (keys.pair(links, Action::LinkUp, Action::LinkDown), "move"),
             (first(links, Action::Follow), "open"),
             (first(links, Action::CloseLinks), "close"),
+        ],
+        Focus::React => vec![
+            (Some("1-6".to_owned()), "react"),
+            (
+                keys.pair(Context::React, Action::PickOlder, Action::PickNewer),
+                "message",
+            ),
+            (first(Context::React, Action::CloseReact), "cancel"),
         ],
     };
     let parts: Vec<String> = list
@@ -1869,7 +2065,11 @@ mod tests {
         assert!(text(&lines).iter().any(|l| l.contains("Look:[image]nice")));
 
         // 80×80 px in 10×20 px cells: 8 columns, 4 rows.
-        let (lines, _, _, slots) = render_with_images(&messages, 60, None, Some(&images));
+        let Content {
+            lines,
+            images: slots,
+            ..
+        } = render_with_images(&messages, 60, None, Some(&images));
         let shown = text(&lines);
         let look = shown.iter().position(|l| l.trim() == "Look:").unwrap();
         assert_eq!(
@@ -1896,7 +2096,7 @@ mod tests {
             now,
             r#"<img src="https://example.com/b.png" width="2000" height="1000">"#,
         )];
-        let (_, _, _, slots) = render_with_images(&wide, 47, None, Some(&images));
+        let slots = render_with_images(&wide, 47, None, Some(&images)).images;
         assert_eq!(
             slots[0].want,
             Want::Exact(ratatui::layout::Size::new(40, 10))
@@ -2015,7 +2215,13 @@ mod tests {
             comrade_core::timestamp::now_ms(),
             html,
         )];
-        let (lines, _, links, images) = render_with_images(&messages, 60, None, None);
+        let Content {
+            lines,
+            links,
+            images,
+            reactions,
+            ..
+        } = render_with_images(&messages, 60, None, None);
         let rendered = Rendered {
             width: 60,
             version: 0,
@@ -2026,6 +2232,7 @@ mod tests {
             links,
             layout: 0,
             images,
+            reactions,
         };
         let shown = text(&rendered.lines);
         let line = shown.iter().position(|l| l.contains("[image]")).unwrap();

@@ -8,16 +8,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use comrade_core::api::{Api, Command, Event, Reactions, SyncStatus};
+use comrade_core::api::{
+    Api, Command, Event, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
+};
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use comrade_core::store::Importance;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontStyle,
-    FontWeight, Hsla, KeyDownEvent, ListAlignment, MouseButton, ObjectFit, ScrollStrategy,
-    SharedString, StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task,
-    TextRun, UnderlineStyle, UniformListScrollHandle, Window, div, font, img, prelude::*, px,
-    uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, Font,
+    FontFallbacks, FontStyle, FontWeight, Hsla, KeyDownEvent, ListAlignment, MouseButton,
+    ObjectFit, ScrollStrategy, SharedString, StrikethroughStyle, StyleRefinement, StyledImage,
+    StyledText, Subscription, Task, TextRun, UnderlineStyle, UniformListScrollHandle, Window, div,
+    font, img, prelude::*, px, uniform_list,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -54,6 +56,8 @@ const FLASH: std::time::Duration = std::time::Duration::from_millis(1200);
 pub struct Fonts {
     pub sans: SharedString,
     pub mono: SharedString,
+    /// For emoji on their own (reactions), in colour.
+    pub emoji: Font,
 }
 
 impl Fonts {
@@ -67,11 +71,47 @@ impl Fonts {
             let name = String::from_utf8(output.stdout).ok()?;
             (output.status.success() && !name.is_empty()).then(|| name.into())
         };
+        let sans = family("sans-serif").unwrap_or_else(|| ".SystemUIFont".into());
+        // GPUI takes each character from the first font that has it, and
+        // an emoji font can't come first (it has no letters): so a font
+        // without emoji, then the emoji font.
+        let mut emoji = font(emoji_free(&sans).unwrap_or_else(|| sans.clone()));
+        if let Some(colour) = family("emoji") {
+            emoji.fallbacks = Some(FontFallbacks::from_fonts(vec![colour.to_string()]));
+        }
         Self {
-            sans: family("sans-serif").unwrap_or_else(|| ".SystemUIFont".into()),
             mono: family("monospace").unwrap_or_else(|| ".ZedMono".into()),
+            emoji,
+            sans,
         }
     }
+}
+
+/// `sans`, or the first font after it in fontconfig's order, that has
+/// letters but no emoji of its own: DejaVu Sans, say, has black and white
+/// faces and hearts.
+fn emoji_free(sans: &str) -> Option<SharedString> {
+    let covers = |family: &str, char: &str| {
+        std::process::Command::new("fc-list")
+            .args([&format!(":family={family}:charset={char}"), "family"])
+            .output()
+            .is_ok_and(|output| !output.stdout.is_empty())
+    };
+    let plain =
+        |family: &str| covers(family, "6d") && !covers(family, "1f606") && !covers(family, "2764");
+    if plain(sans) {
+        return Some(sans.to_owned().into());
+    }
+    let output = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{family[0]}\n", "sans-serif"])
+        .output()
+        .ok()?;
+    let families = String::from_utf8(output.stdout).ok()?;
+    families
+        .lines()
+        .take(16)
+        .find(|family| plain(family))
+        .map(|family| family.to_owned().into())
 }
 
 enum Phase {
@@ -595,6 +635,17 @@ impl Comrade {
         self.compose
             .update(cx, |compose, cx| compose.focus(window, cx));
         cx.notify();
+    }
+
+    /// Add your reaction to a message in the open chat, or take it away.
+    fn react(&mut self, message_id: &str, emoji: &str, on: bool) {
+        let Some(open) = &self.open else { return };
+        self.command(Command::React {
+            chat_id: open.id.clone(),
+            message_id: message_id.to_owned(),
+            emoji: emoji.to_owned(),
+            on,
+        });
     }
 
     /// Stop replying in the open chat; whether you were.
@@ -1438,28 +1489,42 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
             Block::Image(image) => picture(row, b, image, window, cx),
         });
     }
+    // Messages you can reply to you can react to.
+    let react = item.reply.as_ref().map(|_| {
+        let (view, id) = (row.view.clone(), row.id.to_owned());
+        move |emoji: &str, on: bool, cx: &mut App| {
+            let _ = view.update(cx, |view, _| view.react(&id, emoji, on));
+        }
+    });
     if !item.reactions.is_empty() {
-        content = content.child(reactions(&item.reactions, row));
+        content = content.child(reactions(&item.reactions, row, react.clone()));
     }
-    let Some(reply) = &item.reply else {
+    let (Some(reply), Some(react)) = (&item.reply, react) else {
         return element.child(body.child(content)).into_any_element();
     };
-    // Reply: a button that shows while the pointer is over the message,
-    // and in its right-click menu.
+    let mine = |emoji: &str| item.reactions.iter().any(|r| r.mine && r.emoji == emoji);
+    // Reply and the quick reactions: buttons that show while the pointer
+    // is over the message, and in its right-click menu.
     let start_reply = {
         let (view, reply) = (row.view.clone(), reply.clone());
         move |window: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |view, cx| view.start_reply(reply.clone(), window, cx));
         }
     };
-    let button = div()
-        .id(ElementId::NamedInteger("reply".into(), row.ix as u64))
+    let quick: Vec<(&'static str, &'static str, bool)> = QUICK_REACTIONS
+        .iter()
+        .map(|&(emoji, name)| (emoji, name, mine(emoji)))
+        .collect();
+    let bar = div()
         .absolute()
         .top(px(-2.0))
         .right(px(6.0))
         .invisible()
         .group_hover(MESSAGE_GROUP, |style| style.visible())
-        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .px(px(3.0))
         .py(px(1.0))
         .rounded(px(6.0))
         .bg(color(colors::SURFACE))
@@ -1467,25 +1532,73 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
         .border_color(color(colors::BORDER))
         .text_size(px(12.0))
         .text_color(color(colors::DIM))
-        .cursor_pointer()
-        .hover(|style| style.text_color(color(colors::TEXT)))
-        .child("Reply")
-        .on_click({
-            let start_reply = start_reply.clone();
-            move |_, window, cx| start_reply(window, cx)
-        });
-    let content = content.child(button).context_menu(move |menu, _, _| {
+        .children(quick.iter().enumerate().map(|(k, &(emoji, name, on))| {
+            let react = react.clone();
+            div()
+                .id(ElementId::NamedInteger(
+                    "react".into(),
+                    ((row.ix as u64) << 8) | k as u64,
+                ))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .text_size(px(14.0))
+                .font(row.fonts.emoji.clone())
+                .cursor_pointer()
+                .when(on, |button| button.bg(color(colors::ACCENT).opacity(0.16)))
+                .hover(|style| style.bg(color(colors::SELECTED)))
+                .child(emoji)
+                .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                .on_click(move |_, _, cx| react(emoji, !on, cx))
+        }))
+        .child(
+            div()
+                .id(ElementId::NamedInteger("reply".into(), row.ix as u64))
+                .ml(px(2.0))
+                .px(px(6.0))
+                .cursor_pointer()
+                .hover(|style| style.text_color(color(colors::TEXT)))
+                .child("Reply")
+                .on_click({
+                    let start_reply = start_reply.clone();
+                    move |_, window, cx| start_reply(window, cx)
+                }),
+        );
+    let emoji_font = row.fonts.emoji.clone();
+    let content = content.child(bar).context_menu(move |menu, _, _| {
         let start_reply = start_reply.clone();
-        menu.item(
-            PopupMenuItem::new("Reply").on_click(move |_, window, cx| start_reply(window, cx)),
-        )
+        let mut menu = menu
+            .item(
+                PopupMenuItem::new("Reply").on_click(move |_, window, cx| start_reply(window, cx)),
+            )
+            .separator();
+        for &(emoji, name, on) in &quick {
+            let (react, font) = (react.clone(), emoji_font.clone());
+            menu = menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().font(font.clone()).child(emoji))
+                        .child(name)
+                })
+                .accessibility_label(name)
+                .checked(on)
+                .on_click(move |_, _, cx| react(emoji, !on, cx)),
+            );
+        }
+        menu
     });
     element.child(body.child(content)).into_any_element()
 }
 
 /// A message's reactions, under it: each emoji with how many used it, and
-/// who on hover; yours on a wash of the accent.
-fn reactions(reactions: &[Reactions], row: &Row) -> impl IntoElement {
+/// who on hover; yours on a wash of the accent. With `react`, clicking one
+/// adds yours, or takes it away.
+fn reactions(
+    reactions: &[Reactions],
+    row: &Row,
+    react: Option<impl Fn(&str, bool, &mut App) + Clone + 'static>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_wrap()
@@ -1514,9 +1627,18 @@ fn reactions(reactions: &[Reactions], row: &Row) -> impl IntoElement {
                             .text_color(color(colors::DIM))
                     }
                 })
-                .child(r.emoji.clone())
+                .child(div().font(row.fonts.emoji.clone()).child(r.emoji.clone()))
                 .child(r.names.len().to_string())
                 .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
+                .when_some(
+                    react.clone().filter(|_| can_react_with(&r.emoji)),
+                    |pill, react| {
+                        let (emoji, on) = (r.emoji.clone(), !r.mine);
+                        pill.cursor_pointer()
+                            .hover(|style| style.text_color(color(colors::TEXT)))
+                            .on_click(move |_, _, cx| react(&emoji, on, cx))
+                    },
+                )
         }))
 }
 
