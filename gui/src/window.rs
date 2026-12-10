@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use comrade_core::api::{
-    Api, Command, Event, Person, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
+    Api, Command, Draft, Event, Person, QUICK_REACTIONS, Reactions, SyncStatus, can_react_with,
 };
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
@@ -175,6 +175,19 @@ struct Pending {
     quote: Option<Quote>,
     mentions: Vec<Person>,
     pictures: Vec<Attached>,
+    /// An edit of one of your messages: its ID, and its text before on
+    /// one line.
+    edit: Option<(String, String)>,
+}
+
+/// One of your messages, being edited in the compose box.
+struct Editing {
+    message_id: String,
+    /// Its text before, on one line, for the bar over the box.
+    preview: String,
+    /// What the box held before, back when you're done.
+    saved: String,
+    saved_mentions: Vec<Person>,
 }
 
 /// The chat's members over the compose box, while you type `@` and a name.
@@ -210,6 +223,8 @@ pub struct Comrade {
     /// The message you're replying to in each chat, quoted above the
     /// compose box.
     replies: HashMap<String, Quote>,
+    /// Your message being edited in each chat.
+    editing: HashMap<String, Editing>,
     /// The people picked from the mention list for what you're writing,
     /// in each chat.
     picked: HashMap<String, Vec<Person>>,
@@ -259,7 +274,8 @@ impl Comrade {
         let view = cx.weak_entity();
         let subscriptions = vec![
             cx.subscribe_in(&compose, window, Self::on_compose),
-            // Before the boxes have them: the mention list's keys.
+            // Before the boxes have them: the mention list's keys, and ↑ to
+            // edit.
             cx.intercept_keystrokes(move |event, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     if this.intercept(&event.keystroke, window, cx) {
@@ -302,6 +318,7 @@ impl Comrade {
             images,
             drafts: HashMap::new(),
             replies: HashMap::new(),
+            editing: HashMap::new(),
             picked: HashMap::new(),
             attached: HashMap::new(),
             mention_list: None,
@@ -621,7 +638,8 @@ impl Comrade {
         }
     }
 
-    /// Send what's in the compose box, with the pictures attached.
+    /// Send what's in the compose box, with the pictures attached; or, if
+    /// you're editing, save the edit.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         if self.api.is_none() {
@@ -631,34 +649,71 @@ impl Comrade {
         let value = self.compose.read(cx).value().to_string();
         let text = value.trim_end().trim_start_matches('\n').to_owned();
         let mentions = mentioned(&text, self.picked.get(&chat_id).map_or(&[], Vec::as_slice));
-        let pictures = self.attached.remove(&chat_id).unwrap_or_default();
-        if text.trim().is_empty() && pictures.is_empty() {
-            return;
-        }
-        self.last_local_id += 1;
-        let quote = self.replies.remove(&chat_id);
-        self.command(Command::Send {
-            chat_id: chat_id.clone(),
-            text: text.clone(),
-            local_id: self.last_local_id,
-            quote: quote.as_ref().and_then(|q| q.message_id.clone()),
-            mentions: mentions.clone(),
-            pictures: pictures.iter().map(|a| a.picture.clone()).collect(),
-        });
-        self.picked.remove(&chat_id);
-        self.pending.push(Pending {
-            local_id: self.last_local_id,
-            chat_id,
-            text,
-            quote,
-            mentions,
-            pictures,
-        });
+        let local_id = self.last_local_id + 1;
+        // And what the box holds next, with whom it mentions.
+        let (pending, (next, next_mentions)) = if let Some(editing) = self.editing.remove(&chat_id)
+        {
+            if text.trim().is_empty() {
+                self.editing.insert(chat_id, editing);
+                self.error =
+                    Some("An edited message needs some text; to take it away, delete it.".into());
+                cx.notify();
+                return;
+            }
+            self.command(Command::Edit {
+                chat_id: chat_id.clone(),
+                message_id: editing.message_id.clone(),
+                text: text.clone(),
+                local_id,
+                mentions: mentions.clone(),
+            });
+            let pending = Pending {
+                local_id,
+                chat_id,
+                text,
+                quote: None,
+                mentions,
+                pictures: Vec::new(),
+                edit: Some((editing.message_id, editing.preview)),
+            };
+            // What you were writing before comes back.
+            (pending, (editing.saved, editing.saved_mentions))
+        } else {
+            let pictures = self.attached.remove(&chat_id).unwrap_or_default();
+            if text.trim().is_empty() && pictures.is_empty() {
+                return;
+            }
+            let quote = self.replies.remove(&chat_id);
+            self.command(Command::Send {
+                chat_id: chat_id.clone(),
+                text: text.clone(),
+                local_id,
+                quote: quote.as_ref().and_then(|q| q.message_id.clone()),
+                mentions: mentions.clone(),
+                pictures: pictures.iter().map(|a| a.picture.clone()).collect(),
+            });
+            let pending = Pending {
+                local_id,
+                chat_id,
+                text,
+                quote,
+                mentions,
+                pictures,
+                edit: None,
+            };
+            (pending, (String::new(), Vec::new()))
+        };
+        self.last_local_id = local_id;
+        let new = pending.edit.is_none();
+        self.picked.insert(pending.chat_id.clone(), next_mentions);
+        self.pending.push(pending);
         self.error = None;
         self.mention_list = None;
-        self.set_compose(String::new(), window, cx);
-        self.scroller
-            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        self.set_compose(next, window, cx);
+        if new {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        }
         cx.notify();
     }
 
@@ -671,8 +726,8 @@ impl Comrade {
         });
     }
 
-    /// Put a message that failed to send back where it was written, with
-    /// its reply, mentions and pictures. What to tell you.
+    /// Put a message that failed to send back where it was written, and an
+    /// edit back to being edited. What to tell you.
     fn restore_failed(
         &mut self,
         pending: Pending,
@@ -686,8 +741,40 @@ impl Comrade {
             quote,
             mentions,
             pictures,
+            edit,
             ..
         } = pending;
+        if let Some((message_id, preview)) = edit {
+            // You're editing another one there now.
+            if self.editing.contains_key(&chat_id) {
+                return format!("Couldn't save your edit ({error}). It said: {text}");
+            }
+            let open = self.open.as_ref().is_some_and(|o| o.id == chat_id);
+            let saved = if open {
+                self.compose.read(cx).value().to_string()
+            } else {
+                self.drafts.remove(&chat_id).unwrap_or_default()
+            };
+            let saved_mentions = self
+                .picked
+                .insert(chat_id.clone(), mentions)
+                .unwrap_or_default();
+            self.editing.insert(
+                chat_id.clone(),
+                Editing {
+                    message_id,
+                    preview,
+                    saved,
+                    saved_mentions,
+                },
+            );
+            if open {
+                self.set_compose(text, window, cx);
+            } else {
+                self.drafts.insert(chat_id, text);
+            }
+            return format!("Couldn't save your edit: {error}. It's back in its compose box.");
+        }
         self.restore_unsent(&chat_id, &text, window, cx);
         if let Some(quote) = quote {
             self.replies.entry(chat_id.clone()).or_insert(quote);
@@ -718,7 +805,10 @@ impl Comrade {
             ("", _) => since.to_owned(),
             _ => format!("{failed}\n{since}"),
         };
-        if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
+        if let Some(editing) = self.editing.get_mut(chat_id) {
+            // Back once you're done editing.
+            editing.saved = join(text, &editing.saved);
+        } else if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
             let since = self.compose.read(cx).value().to_string();
             self.set_compose(join(text, &since), window, cx);
         } else {
@@ -834,31 +924,36 @@ impl Comrade {
     }
 }
 
-// ---------------------------------------------------- mentions, pictures
+// ------------------------------------------- editing, mentions, pictures
 
 impl Comrade {
-    /// Keys taken before the compose box has them: the mention list's.
-    /// Whether this one was.
+    /// Keys taken before the compose box has them: the mention list's, and
+    /// ↑ in an empty box to edit your last message. Whether this one was.
     fn intercept(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if key.modifiers.modified() || !self.compose.focus_handle(cx).is_focused(window) {
             return false;
         }
-        let Some(list) = &mut self.mention_list else {
-            return false;
-        };
-        let count = list.people.len().max(1);
-        match key.key.as_str() {
-            "up" => list.selected = (list.selected + count - 1) % count,
-            "down" => list.selected = (list.selected + 1) % count,
-            "enter" | "tab" => {
-                let ix = list.selected;
-                self.pick_mention(ix, window, cx);
+        if let Some(list) = &mut self.mention_list {
+            let count = list.people.len().max(1);
+            match key.key.as_str() {
+                "up" => list.selected = (list.selected + count - 1) % count,
+                "down" => list.selected = (list.selected + 1) % count,
+                "enter" | "tab" => {
+                    let ix = list.selected;
+                    self.pick_mention(ix, window, cx);
+                }
+                "escape" => self.mention_list = None,
+                _ => return false,
             }
-            "escape" => self.mention_list = None,
-            _ => return false,
+            cx.notify();
+            return true;
         }
-        cx.notify();
-        true
+        key.key == "up" && self.compose.read(cx).value().is_empty() && self.edit_last(window, cx)
+    }
+
+    /// Escape stops an edit or a reply: whether it did.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.cancel_edit(window, cx) || self.cancel_reply(cx)
     }
 
     /// The compose box, if a chat is open; the window, if not.
@@ -869,6 +964,111 @@ impl Comrade {
         } else {
             window.focus(&self.focus, cx);
         }
+    }
+
+    /// Edit your newest message in the open chat that you can: whether
+    /// there was one.
+    fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = &self.open else { return false };
+        if self.editing.contains_key(&open.id) {
+            return false;
+        }
+        let Some((item, draft)) = open
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| Some((m, m.edit.clone()?)))
+        else {
+            return false;
+        };
+        let preview = item.reply.as_ref().map(|q| q.preview.clone());
+        self.start_edit(
+            item.id.clone(),
+            draft,
+            preview.unwrap_or_default(),
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Edit one of your messages in the open chat: its text goes in the
+    /// compose box, and what you were writing waits until you're done.
+    fn start_edit(
+        &mut self,
+        message_id: String,
+        draft: Arc<Draft>,
+        preview: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let chat_id = open.id.clone();
+        self.cancel_edit(window, cx);
+        let saved = self.compose.read(cx).value().to_string();
+        let saved_mentions = self
+            .picked
+            .insert(chat_id.clone(), draft.mentions.clone())
+            .unwrap_or_default();
+        self.editing.insert(
+            chat_id,
+            Editing {
+                message_id,
+                preview,
+                saved,
+                saved_mentions,
+            },
+        );
+        self.mention_list = None;
+        self.set_compose(draft.text.clone(), window, cx);
+        self.compose
+            .update(cx, |compose, cx| compose.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Stop editing in the open chat, and put back what you were writing:
+    /// whether you were editing.
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = &self.open else { return false };
+        let Some(editing) = self.editing.remove(&open.id) else {
+            return false;
+        };
+        self.picked.insert(open.id.clone(), editing.saved_mentions);
+        self.mention_list = None;
+        self.set_compose(editing.saved, window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Delete one of your messages in the open chat, or bring it back.
+    fn delete(
+        &mut self,
+        message_id: String,
+        undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let chat_id = open.id.clone();
+        if !undo
+            && self
+                .editing
+                .get(&chat_id)
+                .is_some_and(|e| e.message_id == message_id)
+        {
+            self.cancel_edit(window, cx);
+        }
+        self.command(if undo {
+            Command::Undelete {
+                chat_id,
+                message_id,
+            }
+        } else {
+            Command::Delete {
+                chat_id,
+                message_id,
+            }
+        });
     }
 
     /// Show the members whose name you're typing after `@`, or stop.
@@ -934,6 +1134,12 @@ impl Comrade {
         cx: &mut Context<Self>,
     ) {
         if found.is_empty() {
+            return;
+        }
+        if self.editing.contains_key(chat_id) {
+            self.error =
+                Some("An edit can't add pictures; send them in a message of their own.".into());
+            cx.notify();
             return;
         }
         let attached = self.attached.entry(chat_id.to_owned()).or_default();
@@ -1103,9 +1309,9 @@ impl Render for Comrade {
             .line_height(px(20.0))
             // After the compose box, which keeps the keys it uses.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                // Escape stops a reply, wherever the focus is.
+                // Escape stops an edit or a reply, wherever the focus is.
                 let key = &event.keystroke;
-                if key.key == "escape" && !key.modifiers.modified() && this.cancel_reply(cx) {
+                if key.key == "escape" && !key.modifiers.modified() && this.escape(window, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -1382,10 +1588,11 @@ impl Comrade {
                     1 => "a picture".into(),
                     n => format!("{n} pictures"),
                 };
-                let line = match (first.is_empty(), pictures.is_empty()) {
-                    (_, true) => format!("Sending: {first}"),
-                    (true, false) => format!("Sending {pictures}"),
-                    (false, false) => format!("Sending: {first} (and {pictures})"),
+                let line = match (&p.edit, first.is_empty(), pictures.is_empty()) {
+                    (Some(_), ..) => format!("Saving your edit: {first}"),
+                    (None, _, true) => format!("Sending: {first}"),
+                    (None, true, false) => format!("Sending {pictures}"),
+                    (None, false, false) => format!("Sending: {first} (and {pictures})"),
                 };
                 column()
                     .truncate()
@@ -1395,62 +1602,37 @@ impl Comrade {
                     .into_any_element()
             })
             .collect();
-        let replying = self.replies.get(&open.id).map(|quote| {
-            let to = if quote.sender == "You" {
-                "Replying to yourself".to_owned()
-            } else {
-                format!("Replying to {}", quote.sender)
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                // In line with the text in the box.
-                .pl(px(24.0))
-                .pr(px(14.0))
-                .pt(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(color(colors::DIM))
-                                .child(to),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(13.0))
-                                .text_color(color(colors::DIM))
-                                .child(quote.preview.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("cancel-reply")
-                        .flex_none()
-                        .px(px(6.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .text_size(px(16.0))
-                        .text_color(color(colors::DIM))
-                        .hover(|style| style.text_color(color(colors::TEXT)))
-                        .child("×")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.cancel_reply(cx);
-                            this.compose
-                                .update(cx, |compose, cx| compose.focus(window, cx));
-                        })),
-                )
-        });
+        let editing = self.editing.get(&open.id);
+        // Editing, or replying: what the box is for, over it.
+        let bar = match (editing, self.replies.get(&open.id)) {
+            (Some(editing), _) => Some(compose_bar(
+                "cancel-edit",
+                "Editing your message".into(),
+                editing.preview.clone(),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_edit(window, cx);
+                    this.focus_compose(window, cx);
+                }),
+            )),
+            (None, Some(quote)) => Some(compose_bar(
+                "cancel-reply",
+                if quote.sender == "You" {
+                    "Replying to yourself".to_owned()
+                } else {
+                    format!("Replying to {}", quote.sender)
+                },
+                quote.preview.clone(),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.cancel_reply(cx);
+                    this.focus_compose(window, cx);
+                }),
+            )),
+            (None, None) => None,
+        };
         let attached = self
             .attached
             .get(&open.id)
-            .filter(|a| !a.is_empty())
+            .filter(|a| editing.is_none() && !a.is_empty())
             .map(|attached| thumbnails(attached, cx));
         let mentions = self
             .mention_list
@@ -1495,7 +1677,7 @@ impl Comrade {
                 .flex_col()
                 .bg(color(colors::SURFACE))
                 .rounded(px(10.0))
-                .children(replying)
+                .children(bar)
                 .children(attached)
                 .child(
                     div()
@@ -1513,7 +1695,7 @@ impl Comrade {
                                     .on_paste(paste),
                             ),
                         )
-                        .child(attach),
+                        .when(editing.is_none(), |row| row.child(attach)),
                 )
                 .children(mentions),
         );
@@ -1759,6 +1941,57 @@ fn button(
         .on_click(on_click)
 }
 
+/// What the compose box is for, over it: replying to or editing a message,
+/// with its start; × stops.
+fn compose_bar(
+    id: &'static str,
+    heading: String,
+    preview: String,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        // In line with the text in the box.
+        .pl(px(24.0))
+        .pr(px(14.0))
+        .pt(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(colors::DIM))
+                        .child(heading),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(color(colors::DIM))
+                        .child(preview),
+                ),
+        )
+        .child(
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(16.0))
+                .text_color(color(colors::DIM))
+                .hover(|style| style.text_color(color(colors::TEXT)))
+                .child("×")
+                .on_click(on_cancel),
+        )
+}
+
 /// The pictures to go with the next message, small, each with × to take
 /// it away.
 fn thumbnails(attached: &[Attached], cx: &mut Context<Comrade>) -> Div {
@@ -1976,6 +2209,36 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
     if let Some(quote) = &item.quote {
         content = content.child(quote_block(quote, row));
     }
+    if item.undelete {
+        // "You deleted this message", and a way back.
+        let (view, id) = (row.view.clone(), item.id.clone());
+        content = content.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .italic()
+                        .text_color(color(colors::DIM))
+                        .child("You deleted this message"),
+                )
+                .child(
+                    div()
+                        .id(ElementId::NamedInteger("undelete".into(), row.ix as u64))
+                        .text_size(px(13.0))
+                        .cursor_pointer()
+                        .text_color(color(colors::ACCENT))
+                        .hover(|style| style.underline())
+                        .child("Undo")
+                        .on_click(move |_, window, cx| {
+                            let _ = view
+                                .update(cx, |view, cx| view.delete(id.clone(), true, window, cx));
+                        }),
+                ),
+        );
+        return element.child(body.child(content)).into_any_element();
+    }
     for (b, block) in item.blocks.iter().enumerate() {
         content = content.child(match block {
             Block::Text(pieces) => paragraph(row, b, pieces),
@@ -2004,10 +2267,33 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
             let _ = view.update(cx, |view, cx| view.start_reply(reply.clone(), window, cx));
         }
     };
+    // And Edit and Delete, on yours.
+    let start_edit = item.edit.clone().map(|draft| {
+        let (view, id, preview) = (row.view.clone(), item.id.clone(), reply.preview.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |view, cx| {
+                view.start_edit(id.clone(), draft.clone(), preview.clone(), window, cx)
+            });
+        }
+    });
+    let delete = item.can_delete.then(|| {
+        let (view, id) = (row.view.clone(), item.id.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |view, cx| view.delete(id.clone(), false, window, cx));
+        }
+    });
     let quick: Vec<(&'static str, &'static str, bool)> = QUICK_REACTIONS
         .iter()
         .map(|&(emoji, name)| (emoji, name, mine(emoji)))
         .collect();
+    let bar_button = |name: &'static str, label: &'static str| {
+        div()
+            .id(ElementId::NamedInteger(name.into(), row.ix as u64))
+            .px(px(6.0))
+            .cursor_pointer()
+            .hover(|style| style.text_color(color(colors::TEXT)))
+            .child(label)
+    };
     let bar = div()
         .absolute()
         .top(px(-2.0))
@@ -2043,27 +2329,37 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
                 .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
                 .on_click(move |_, _, cx| react(emoji, !on, cx))
         }))
-        .child(
-            div()
-                .id(ElementId::NamedInteger("reply".into(), row.ix as u64))
-                .ml(px(2.0))
-                .px(px(6.0))
-                .cursor_pointer()
-                .hover(|style| style.text_color(color(colors::TEXT)))
-                .child("Reply")
-                .on_click({
-                    let start_reply = start_reply.clone();
-                    move |_, window, cx| start_reply(window, cx)
-                }),
-        );
+        .child(bar_button("reply", "Reply").ml(px(2.0)).on_click({
+            let start_reply = start_reply.clone();
+            move |_, window, cx| start_reply(window, cx)
+        }))
+        .when_some(start_edit.clone(), |bar, start_edit| {
+            bar.child(
+                bar_button("edit", "Edit").on_click(move |_, window, cx| start_edit(window, cx)),
+            )
+        })
+        .when_some(delete.clone(), |bar, delete| {
+            bar.child(
+                bar_button("delete", "Delete").on_click(move |_, window, cx| delete(window, cx)),
+            )
+        });
     let emoji_font = row.fonts.emoji.clone();
     let content = content.child(bar).context_menu(move |menu, _, _| {
         let start_reply = start_reply.clone();
-        let mut menu = menu
-            .item(
-                PopupMenuItem::new("Reply").on_click(move |_, window, cx| start_reply(window, cx)),
-            )
-            .separator();
+        let mut menu = menu.item(
+            PopupMenuItem::new("Reply").on_click(move |_, window, cx| start_reply(window, cx)),
+        );
+        if let Some(start_edit) = start_edit.clone() {
+            menu = menu.item(
+                PopupMenuItem::new("Edit").on_click(move |_, window, cx| start_edit(window, cx)),
+            );
+        }
+        if let Some(delete) = delete.clone() {
+            menu = menu.item(
+                PopupMenuItem::new("Delete").on_click(move |_, window, cx| delete(window, cx)),
+            );
+        }
+        let mut menu = menu.separator();
         for &(emoji, name, on) in &quick {
             let (react, font) = (react.clone(), emoji_font.clone());
             menu = menu.item(

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use comrade_core::api::{ChatMessages, Message, Person, Reactions};
+use comrade_core::api::{ChatMessages, Draft, Message, Person, Reactions, edit_draft};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::open::web_url;
@@ -155,6 +155,12 @@ pub struct MessageItem {
     pub importance: Importance,
     /// One entry per emoji.
     pub reactions: Vec<Reactions>,
+    /// Yours to edit: its text and mentions, for the compose box.
+    pub edit: Option<Arc<Draft>>,
+    /// Yours, and not deleted.
+    pub can_delete: bool,
+    /// Yours, and deleted: you can bring it back.
+    pub undelete: bool,
 }
 
 /// A quoted message: what a reply quotes, or what replying would.
@@ -217,8 +223,14 @@ pub struct Style {
 #[derive(Default)]
 pub struct MessageCache {
     chat_id: String,
-    /// Message ID → (modified at, its blocks).
-    rendered: HashMap<String, (i64, Blocks)>,
+    /// Message ID → what was rendered of it.
+    rendered: HashMap<String, Rendered>,
+}
+
+struct Rendered {
+    modified_at: i64,
+    blocks: Blocks,
+    edit: Option<Arc<Draft>>,
 }
 
 impl MessageCache {
@@ -230,12 +242,17 @@ impl MessageCache {
         let mut rendered = HashMap::with_capacity(m.messages.len());
         let items = message_items(&m.messages, |message| {
             let row = &message.row;
-            let blocks = match self.rendered.remove(&row.id) {
-                Some((at, blocks)) if at == row.modified_at => blocks,
-                _ => Arc::new(blocks(message)),
-            };
-            rendered.insert(row.id.clone(), (row.modified_at, blocks.clone()));
-            blocks
+            let kept = self.rendered.remove(&row.id).filter(|r| {
+                r.modified_at == row.modified_at && r.edit.is_some() == message.can_edit
+            });
+            let kept = kept.unwrap_or_else(|| Rendered {
+                modified_at: row.modified_at,
+                blocks: Arc::new(blocks(message)),
+                edit: message.can_edit.then(|| Arc::new(edit_draft(row))),
+            });
+            let both = (kept.blocks.clone(), kept.edit.clone());
+            rendered.insert(row.id.clone(), kept);
+            both
         });
         self.rendered = rendered;
         Messages {
@@ -248,10 +265,11 @@ impl MessageCache {
     }
 }
 
-/// The messages to draw, oldest first; `text` gives each one's blocks.
+/// The messages to draw, oldest first; `text` gives each one's blocks, and
+/// what editing it starts from.
 fn message_items(
     messages: &[Message],
-    mut text: impl FnMut(&Message) -> Blocks,
+    mut text: impl FnMut(&Message) -> (Blocks, Option<Arc<Draft>>),
 ) -> Vec<MessageItem> {
     let today = today();
     let mut items = Vec::with_capacity(messages.len());
@@ -275,6 +293,9 @@ fn message_items(
                 reply: None,
                 importance: Importance::Normal,
                 reactions: Vec::new(),
+                edit: None,
+                can_delete: false,
+                undelete: false,
             });
             previous = Some(m);
             continue;
@@ -320,12 +341,13 @@ fn message_items(
             time: clock(row.created_at),
             app: matches!(row.sender, Sender::Application { .. }),
         });
+        let (blocks, edit) = text(m);
         items.push(MessageItem {
             id: row.id.clone(),
             day,
             header,
             event: None,
-            blocks: text(m),
+            blocks,
             quote,
             reply,
             importance: if row.deleted_at.is_none() {
@@ -334,6 +356,9 @@ fn message_items(
                 Importance::Normal
             },
             reactions: m.reactions.clone(),
+            edit,
+            can_delete: m.can_delete,
+            undelete: m.mine && row.deleted_at.is_some(),
         });
         previous = Some(m);
     }
@@ -353,7 +378,12 @@ fn blocks(m: &Message) -> Vec<Block> {
         },
     };
     if row.deleted_at.is_some() {
-        return vec![Block::Text(vec![dim("Message deleted", true)])];
+        let text = if m.mine {
+            "You deleted this message"
+        } else {
+            "Message deleted"
+        };
+        return vec![Block::Text(vec![dim(text, true)])];
     }
     let blank = |pieces: &[Piece]| pieces.iter().all(|piece| piece.text.trim().is_empty());
     let mut blocks = Vec::new();
@@ -586,6 +616,8 @@ mod tests {
             mentions_you: Vec::new(),
             quote: None,
             reactions: Vec::new(),
+            can_edit: false,
+            can_delete: false,
         }
     }
 
@@ -791,6 +823,60 @@ mod tests {
         let edited = cache.messages(&list).items[0].blocks.clone();
         assert!(matches!(&edited[0], Block::Text(pieces) if pieces[0].text == "edited"));
         assert_eq!(cache.messages(&list).members, list.members);
+    }
+
+    #[test]
+    fn your_messages_can_be_edited_and_deleted() {
+        let now = comrade_core::timestamp::now_ms();
+        let me = Sender::User {
+            id: Some("me".into()),
+            name: Some("Sam Taylor".into()),
+        };
+        let mut yours = message(
+            "1",
+            me.clone(),
+            now,
+            r#"<p><at id="0">Robin Kline</at> can you <b>look</b>?</p>"#,
+        );
+        yours.row.mentions = vec![comrade_core::store::MentionRow {
+            id: 0,
+            user_id: Some("u1".into()),
+            everyone: false,
+        }];
+        (yours.mine, yours.can_edit, yours.can_delete) = (true, true, true);
+        let mut deleted = message("2", me, now + 1, "");
+        deleted.row.deleted_at = Some(now + 2);
+        deleted.mine = true;
+        let theirs = message("3", robin(), now + 3, "<p>sure</p>");
+        let mut cache = MessageCache::default();
+        let mut list = ChatMessages {
+            chat_id: "c".into(),
+            messages: vec![yours, deleted, theirs],
+            at_start: true,
+            loading_older: false,
+            members: Vec::new(),
+        };
+        let shown = cache.messages(&list).items;
+        let draft = shown[0].edit.as_deref().expect("yours to edit");
+        assert_eq!(draft.text, "@Robin Kline can you look?");
+        assert_eq!(draft.mentions, [person("u1", "Robin Kline")]);
+        assert!(shown[0].can_delete && !shown[0].undelete);
+        assert_eq!(text(&shown[1]), ["You deleted this message"]);
+        assert!(shown[1].edit.is_none() && !shown[1].can_delete && shown[1].undelete);
+        assert!(shown[2].edit.is_none() && !shown[2].can_delete && !shown[2].undelete);
+        // Kept with the text while the message doesn't change, and gone
+        // once it can't be edited.
+        let again = cache.messages(&list).items;
+        assert!(Arc::ptr_eq(
+            shown[0].edit.as_ref().unwrap(),
+            again[0].edit.as_ref().unwrap()
+        ));
+        list.messages[0].can_edit = false;
+        assert_eq!(cache.messages(&list).items[0].edit, None);
+        // Someone else's deleted message stays anonymous.
+        let mut gone = message("4", robin(), now, "");
+        gone.row.deleted_at = Some(now);
+        assert_eq!(text(&items(&[gone])[0]), ["Message deleted"]);
     }
 
     #[test]

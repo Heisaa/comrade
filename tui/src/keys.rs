@@ -4,7 +4,7 @@
 //! Keys are bound to actions in five places: the chat list and messages
 //! (`[keys]`), the compose box (`[keys.compose]`), the search box
 //! (`[keys.search]`), the list of links (`[keys.links]`) and picking a
-//! message to react to (`[keys.pick]`). Naming an
+//! message to react to, reply to, edit or delete (`[keys.pick]`). Naming an
 //! action in the config replaces its default keys. Quit, refresh and redraw
 //! work everywhere; while you type in a box, only with their keys that
 //! don't type text (`ctrl+c`, not `q`).
@@ -57,10 +57,13 @@ pub enum Action {
     LinkDown,
     Follow,
     CloseLinks,
-    // Picking a message to react to.
+    // Picking a message to react to (or reply to, edit, delete).
     PickOlder,
     PickNewer,
     CloseReact,
+    PickReply,
+    PickEdit,
+    PickDelete,
 }
 
 impl Action {
@@ -77,7 +80,7 @@ pub enum Context {
     Compose,
     Search,
     Links,
-    /// Picking a message to react to.
+    /// Picking a message to react to, reply to, edit or delete.
     React,
 }
 
@@ -171,6 +174,9 @@ const REACT: &[(&str, Action, &[&str])] = &[
     ("older", Action::PickOlder, &["up", "k"]),
     ("newer", Action::PickNewer, &["down", "j"]),
     ("close", Action::CloseReact, &["esc", "q"]),
+    ("reply", Action::PickReply, &["r"]),
+    ("edit", Action::PickEdit, &["e"]),
+    ("delete", Action::PickDelete, &["d"]),
 ];
 
 /// A key with its modifiers. Letters carry Shift in their case: `G`, not

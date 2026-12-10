@@ -164,6 +164,35 @@ impl Urls {
         )
     }
 
+    /// One message: to fetch it, or to edit it (`PATCH`).
+    pub fn message(&self, chat_id: &str, message_id: &str) -> String {
+        format!(
+            "{}{}/{}",
+            self.base,
+            messages_path(chat_id),
+            segment(message_id)
+        )
+    }
+
+    /// Delete one of your messages (`softDelete`), or bring it back
+    /// (`undoSoftDelete`). Only under `/users/{id}`, unlike the rest.
+    pub fn delete_message(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        message_id: &str,
+        undo: bool,
+    ) -> String {
+        let action = if undo { "undoSoftDelete" } else { "softDelete" };
+        format!(
+            "{}/users/{}/chats/{}/messages/{}/{action}",
+            self.base,
+            segment(user_id),
+            segment(chat_id),
+            segment(message_id)
+        )
+    }
+
     pub fn mark_read(&self, chat_id: &str) -> String {
         format!(
             "{}/chats/{}/markChatReadForUser",
@@ -375,6 +404,23 @@ mod tests {
         assert_eq!(
             urls().subscription("7f105c7d-2dc5-4530-97cd-4e7ae6534c07"),
             format!("{B}/subscriptions/7f105c7d-2dc5-4530-97cd-4e7ae6534c07")
+        );
+    }
+
+    #[test]
+    fn your_messages() {
+        const USER: &str = "48d31887-5fad-4d73-a9f5-3c356e68a038";
+        assert_eq!(
+            urls().message(CHAT, "1615971548136"),
+            format!("{B}/chats/{CHAT}/messages/1615971548136")
+        );
+        assert_eq!(
+            urls().delete_message(USER, CHAT, "1615971548136", false),
+            format!("{B}/users/{USER}/chats/{CHAT}/messages/1615971548136/softDelete")
+        );
+        assert_eq!(
+            urls().delete_message(USER, CHAT, "1615971548136", true),
+            format!("{B}/users/{USER}/chats/{CHAT}/messages/1615971548136/undoSoftDelete")
         );
     }
 

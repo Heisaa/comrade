@@ -208,6 +208,83 @@ pub fn hosted_image(temporary_id: usize, size: Option<(u32, u32)>) -> String {
     tag
 }
 
+/// A message's text to edit: plain, with its mentions written `@Name` as
+/// you'd type them. Teams' newer clients mention someone with one `<at>`
+/// per word of their name; those come together again as one. `mentioned`
+/// says who each `<at>` (by `id`) mentions, if a person. Also returns those
+/// people, by user ID with the name the text gives them.
+pub fn to_editable(
+    html: &str,
+    mentioned: impl Fn(i64) -> Option<String>,
+) -> (String, Vec<(String, String)>) {
+    enum Piece<'a> {
+        Html(&'a str),
+        /// Who it mentions, if a person, and its text.
+        At(Option<String>, String),
+    }
+    let mut pieces = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        let (before, tag_and_on) = rest.split_at(start);
+        let Some(end) = tag_end(tag_and_on) else {
+            break;
+        };
+        let tag = &tag_and_on[..=end];
+        let is_at = tag.len() > 3
+            && tag[1..3].eq_ignore_ascii_case("at")
+            && tag[3..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>');
+        let close = tag_and_on.to_ascii_lowercase().find("</at>");
+        pieces.push(Piece::Html(before));
+        match (is_at, close) {
+            (true, Some(close)) => {
+                let name = to_text(&tag_and_on[end + 1..close]).trim().to_owned();
+                let user = attribute(tag, "id")
+                    .and_then(|id| id.trim().parse::<i64>().ok())
+                    .and_then(&mentioned);
+                pieces.push(Piece::At(user, name));
+                rest = &tag_and_on[close + "</at>".len()..];
+            }
+            _ => {
+                pieces.push(Piece::Html(tag));
+                rest = &tag_and_on[end + 1..];
+            }
+        }
+    }
+    pieces.push(Piece::Html(rest));
+
+    let blank = |html: &str| !html.contains('<') && decode(html).trim().is_empty();
+    let mut rewritten = String::with_capacity(html.len());
+    let mut people: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        match &pieces[i] {
+            Piece::Html(html) => rewritten.push_str(html),
+            Piece::At(None, name) => rewritten.push_str(&escape(name)),
+            Piece::At(Some(user), name) => {
+                // Later `<at>`s for the same person, with only spaces
+                // between, are more of their name.
+                let mut name = name.clone();
+                while let [Piece::Html(gap), Piece::At(Some(next), more), ..] = &pieces[i + 1..]
+                    && next == user
+                    && blank(gap)
+                {
+                    name.push(' ');
+                    name.push_str(more);
+                    i += 2;
+                }
+                rewritten.push('@');
+                rewritten.push_str(&escape(&name));
+                let person = (user.clone(), name);
+                if !people.contains(&person) {
+                    people.push(person);
+                }
+            }
+        }
+        i += 1;
+    }
+    (to_text(&rewritten), people)
+}
+
 fn run_style(tags: &[RichAnnotation]) -> RunStyle {
     let mut style = RunStyle::default();
     for tag in tags {
@@ -706,6 +783,38 @@ mod tests {
             hosted_image(4, None),
             "<img src=\"../hostedContents/4/$value\" alt=\"image\">"
         );
+    }
+
+    #[test]
+    fn text_to_edit() {
+        let who = |id: i64| match id {
+            0 | 1 => Some("u-robin".to_owned()),
+            2 => Some("u-megan".to_owned()),
+            _ => None,
+        };
+        // Newer Teams: one `<at>` per word of a name.
+        let (text, people) = to_editable(
+            "<attachment id=\"17\"></attachment><p>Hi <at id=\"0\">Robin</at>&nbsp;<at id=\"1\">Kline</at> \
+             and <at id=\"2\">Megan</at>, <at id=\"3\">everyone</at>: a &lt;b&gt;</p><p>two</p>",
+            who,
+        );
+        assert_eq!(text, "Hi @Robin Kline and @Megan, everyone: a <b>\ntwo");
+        assert_eq!(
+            people,
+            [
+                ("u-robin".to_owned(), "Robin Kline".to_owned()),
+                ("u-megan".to_owned(), "Megan".to_owned())
+            ]
+        );
+        // Sent back, it's the same mentions.
+        let names: Vec<&str> = people.iter().map(|(_, n)| n.as_str()).collect();
+        let (html, mentioned) = text_with_mentions(&text, &names);
+        assert_eq!(mentioned, [0, 1]);
+        assert!(html.starts_with("Hi <at id=\"0\">Robin Kline</at> and <at id=\"1\">Megan</at>"));
+        // Words between keep two mentions apart.
+        let (text, people) = to_editable("<at id=\"0\">Robin</at> or <at id=\"1\">Robin</at>", who);
+        assert_eq!(text, "@Robin or @Robin");
+        assert_eq!(people.len(), 1);
     }
 
     #[test]

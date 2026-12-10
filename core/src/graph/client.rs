@@ -130,6 +130,36 @@ impl Graph {
         decode(response?, &url).await
     }
 
+    /// Replace the text (and mentions) of one of your messages.
+    pub async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        message: &NewMessage,
+    ) -> Result<()> {
+        let url = self.urls.message(chat_id, message_id);
+        self.send(Method::PATCH, &url, Some(message), Retry::Throttled)
+            .await?;
+        Ok(())
+    }
+
+    /// One message as it is now.
+    pub async fn message(&self, chat_id: &str, message_id: &str) -> Result<ChatMessage> {
+        self.get(&self.urls.message(chat_id, message_id)).await
+    }
+
+    /// Delete one of your messages, or bring it back (`undo`).
+    pub async fn delete_message(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        message_id: &str,
+        undo: bool,
+    ) -> Result<()> {
+        self.post_empty(&self.urls.delete_message(user_id, chat_id, message_id, undo))
+            .await
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let response = self
             .send(Method::GET, url, None::<&()>, Retry::Throttled)
@@ -181,6 +211,13 @@ impl Graph {
     /// POST that answers `204 No Content`, like `markChatReadForUser`.
     pub async fn post_no_content<B: Serialize>(&self, url: &str, body: &B) -> Result<()> {
         self.send(Method::POST, url, Some(body), Retry::Throttled)
+            .await?;
+        Ok(())
+    }
+
+    /// POST with no body, answered with no content, like `softDelete`.
+    pub async fn post_empty(&self, url: &str) -> Result<()> {
+        self.send(Method::POST, url, None::<&()>, Retry::Throttled)
             .await?;
         Ok(())
     }

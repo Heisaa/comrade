@@ -663,15 +663,15 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
         ui.areas.compose = Some(compose);
         inner = messages;
     }
-    // Picking a message to react to: the reactions on a line of their own
-    // under the messages.
+    // Picking a message: the reactions and what else you can do, on lines
+    // of their own under the messages.
     let picked = ui.picking.as_ref().map(|p| p.message_id.clone());
     if let Some(id) = &picked
-        && inner.height > 2
+        && inner.height > 3
     {
-        let [messages, line] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-        draw_picker(frame, line, ui, id);
+        let [messages, lines] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(inner);
+        draw_picker(frame, lines, ui, id);
         inner = messages;
     }
     let height = usize::from(inner.height);
@@ -852,50 +852,77 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     }
 }
 
-/// The quick reactions, numbered, for the picked message; yours in the
-/// accent, as choosing one again takes it away.
+/// The quick reactions, numbered, for the picked message (yours in the
+/// accent, as choosing one again takes it away); under them, what else
+/// you can do with it.
 fn draw_picker(frame: &mut Frame, area: Rect, ui: &mut Ui, message_id: &str) {
-    let mine: Vec<&str> = ui
+    let [first, second] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let Some(m) = ui
         .open
         .as_ref()
         .and_then(|open| open.messages.iter().find(|m| m.row.id == message_id))
-        .map(|m| {
-            m.reactions
-                .iter()
-                .filter(|r| r.mine)
-                .map(|r| r.emoji.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut spans = vec![Span::styled(" React ", Style::new().dim())];
-    let mut x = area.x + 7;
+    else {
+        return;
+    };
+    let deleted = m.row.deleted_at.is_some();
     let mut spots = Vec::new();
-    for (i, (emoji, _)) in QUICK_REACTIONS.iter().enumerate() {
-        let text = format!(" {} {emoji} ", i + 1);
-        let width = u16::try_from(text.width()).unwrap_or(0);
-        spots.push((x, x + width));
-        x += width;
-        let style = if mine.contains(emoji) {
-            Style::new().fg(Color::Black).bg(ACCENT)
-        } else {
-            Style::new()
-        };
-        spans.push(Span::styled(text, style));
+    if deleted {
+        frame.render_widget(
+            Paragraph::new(Span::styled(" Deleted", Style::new().dim().italic())),
+            first,
+        );
+    } else {
+        let mine: Vec<&str> = m
+            .reactions
+            .iter()
+            .filter(|r| r.mine)
+            .map(|r| r.emoji.as_str())
+            .collect();
+        let mut spans = vec![Span::styled(" React ", Style::new().dim())];
+        let mut x = first.x + 7;
+        for (i, (emoji, _)) in QUICK_REACTIONS.iter().enumerate() {
+            let text = format!(" {} {emoji} ", i + 1);
+            let width = u16::try_from(text.width()).unwrap_or(0);
+            spots.push((x, x + width));
+            x += width;
+            let style = if mine.contains(emoji) {
+                Style::new().fg(Color::Black).bg(ACCENT)
+            } else {
+                Style::new()
+            };
+            spans.push(Span::styled(text, style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), first);
     }
+    // Only what this message allows.
     let keys = &ui.keys;
+    let key = |action| keys.first(Context::React, action).map(|k| k.to_string());
     let parts: Vec<String> = [
-        keys.pair(Context::React, Action::PickOlder, Action::PickNewer)
-            .map(|k| format!("{k} message")),
-        keys.first(Context::React, Action::CloseReact)
-            .map(|k| format!("{k} cancel")),
+        (key(Action::PickReply).filter(|_| !deleted), "reply"),
+        (key(Action::PickEdit).filter(|_| m.can_edit), "edit"),
+        (key(Action::PickDelete).filter(|_| m.can_delete), "delete"),
+        (
+            key(Action::PickDelete).filter(|_| deleted && m.mine),
+            "bring back",
+        ),
+        (
+            keys.pair(Context::React, Action::PickOlder, Action::PickNewer),
+            "message",
+        ),
+        (key(Action::CloseReact), "cancel"),
     ]
     .into_iter()
-    .flatten()
+    .filter_map(|(key, what)| key.map(|k| format!("{k} {what}")))
     .collect();
-    let help = parts.join("  ");
-    spans.push(Span::styled(format!("  {help}"), Style::new().dim()));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    ui.areas.picker = Some(Picker { area, spots });
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {}", parts.join("  ")),
+            Style::new().dim(),
+        )),
+        second,
+    );
+    ui.areas.picker = Some(Picker { area: first, spots });
 }
 
 /// Make a link's cells an OSC 8 hyperlink. Each cell carries the codes
@@ -938,11 +965,40 @@ fn compose_height(ui: &Ui, width: u16) -> u16 {
     u16::try_from(rows.clamp(1, 6)).unwrap_or(6) + 1
 }
 
-/// Above the compose box: the images to send, and the people for the
-/// `@name` being typed.
+/// Above the compose box: the edit or reply under way, the images to
+/// send, and the people for the `@name` being typed.
 fn compose_extras(ui: &Ui, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let writing = &ui.writing;
+    let cancel = ui
+        .keys
+        .first(Context::Compose, Action::ComposeBack)
+        .map(|k| format!(" · {k} cancels"))
+        .unwrap_or_default();
+    let accent = Style::new().fg(ACCENT).bold();
+    if writing.editing.is_some() {
+        lines.push(Line::from(vec![
+            Span::styled(" ✎ Editing", accent),
+            Span::styled(cancel.clone(), Style::new().dim()),
+        ]));
+    } else if let Some(quote) = &writing.reply {
+        let name = match (&quote.sender, quote.mine) {
+            (_, true) => "yourself",
+            (Some(name), false) => name.as_str(),
+            (None, false) => "Unknown",
+        };
+        let head = format!(" ↩ Replying to {name}");
+        let room = width.saturating_sub(head.width() + cancel.width() + 2);
+        let mut spans = vec![Span::styled(head, accent)];
+        if room > 1 && !quote.preview.is_empty() {
+            spans.push(Span::styled(
+                format!("  {}", fit(&quote.preview, room)),
+                Style::new().dim(),
+            ));
+        }
+        spans.push(Span::styled(cancel, Style::new().dim()));
+        lines.push(Line::from(spans));
+    }
     if !writing.pictures.is_empty() {
         let list: Vec<String> = writing.pictures.iter().map(clipboard::describe).collect();
         let mut spans = vec![
@@ -988,12 +1044,21 @@ fn compose_extras(ui: &Ui, width: usize) -> Vec<Line<'static>> {
 fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     let focused = ui.focus == Focus::Compose;
     let keys = &ui.keys;
+    let editing = ui.writing.editing.is_some();
+    let back = if editing || ui.writing.reply.is_some() {
+        "cancel"
+    } else {
+        "chats"
+    };
     let (rule, title) = if focused {
         let title = hints(
             &[
-                (keys.first(Context::Compose, Action::Send), "send"),
+                (
+                    keys.first(Context::Compose, Action::Send),
+                    if editing { "save" } else { "send" },
+                ),
                 (keys.first(Context::Compose, Action::Newline), "new line"),
-                (keys.first(Context::Compose, Action::ComposeBack), "chats"),
+                (keys.first(Context::Compose, Action::ComposeBack), back),
             ],
             " · ",
         );
@@ -1027,9 +1092,13 @@ fn draw_compose(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     frame.render_widget(&ui.compose, area);
 }
 
-/// A message still on its way to Graph.
+/// A message (or an edit) still on its way to Graph.
 fn pending_line(pending: &Pending, width: usize) -> Line<'static> {
-    let label = "sending… ";
+    let label = if pending.writing.editing.is_some() {
+        "saving edit… "
+    } else {
+        "sending… "
+    };
     let mut what = pending.text.lines().next().unwrap_or("").to_owned();
     let images = match pending.writing.pictures.len() {
         0 => None,
@@ -1443,6 +1512,12 @@ fn draw_status(frame: &mut Frame, area: Rect, ui: &Ui) {
         left.push(span);
     };
     // First: it's about what you just did, and goes with your next key.
+    if ui.picking.as_ref().is_some_and(|p| p.confirm_delete) {
+        add(Span::styled(
+            "Delete this message? y deletes it, any other key keeps it",
+            Style::new().fg(Color::Yellow).bold(),
+        ));
+    }
     if let Some(error) = &ui.error {
         add(Span::styled(error.clone(), Style::new().fg(Color::Red)));
     }
@@ -1838,6 +1913,8 @@ mod tests {
             mentions_you: Vec::new(),
             quote: None,
             reactions: Vec::new(),
+            can_edit: false,
+            can_delete: false,
         }
     }
 

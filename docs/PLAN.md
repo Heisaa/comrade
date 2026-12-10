@@ -17,7 +17,7 @@ comrade is a small Rust client for Microsoft Teams chat built on the official Mi
 
 - Team channels (needs permissions that usually require admin consent)
 - Presence: seeing colleagues' status, and setting your own (while you use only this client, colleagues will likely see you as Away or Offline)
-- Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), mentioning `@everyone`, replying to a specific message in the terminal (the desktop window does)
+- Marking messages important or urgent (it's shown), reacting with emoji beyond Teams' six (other people's show), mentioning `@everyone`
 - Saving attachments to disk; sending files other than images; animated GIFs in the terminal
 - GPUI desktop frontend
 - A background daemon so notifications work with no UI open
@@ -172,6 +172,8 @@ v1 needs these Graph v1.0 calls, all under `https://graph.microsoft.com/v1.0`. C
 | Find old subscriptions | `GET /subscriptions` | `Chat.ReadWrite` | Delete leftovers from earlier runs; a duplicate subscription gets `409 Conflict` |
 | Unsubscribe | `DELETE /subscriptions/{id}` | `Chat.ReadWrite` | On exit, before sleep, and when Tailscale goes down |
 | Send with mentions or images | `POST /chats/{id}/messages` | `ChatMessage.Send` | `<at id="0">Name</at>` in the body and a `mentions` entry per tag; images as `hostedContents` (base64, at most 4 MB each) that the body's `<img src="../hostedContents/1/$value">` points at |
+| Edit your message | `PATCH /chats/{id}/messages/{id}` | `Chat.ReadWrite` | New `body` and `mentions`; `204`. The body keeps the old one's `<attachment>` tags so quotes and files stay. Then `GET` the message to cache it |
+| Delete your message, or bring it back | `POST /users/{my-id}/chats/{id}/messages/{id}/softDelete` (`undoSoftDelete`) | `Chat.ReadWrite` | No body; `204`. Only under `/users/{id}` |
 
 Sources: [list chats](https://learn.microsoft.com/en-us/graph/api/chat-list), [list messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages), [send message](https://learn.microsoft.com/en-us/graph/api/chat-post-messages), [mark chat read](https://learn.microsoft.com/en-us/graph/api/chat-markchatreadforuser), [mark chat unread](https://learn.microsoft.com/en-us/graph/api/chat-markchatunreadforuser), [chat message notifications](https://learn.microsoft.com/en-us/graph/teams-changenotifications-chatmessage), [webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks).
 
@@ -398,9 +400,10 @@ Live updates were built before M2, since the subscription was the last open ques
 
 What a day with comrade instead of Teams would run into first, in both frontends.
 
+- [x] Editing and deleting your messages: `Command::Edit` goes through the outbox with sends, as a `PATCH` of the body and mentions that keeps the old body's `<attachment>` tags (quotes and files stay), then a `GET` to cache it; `Event::Sent` answers it, so a failed edit goes back into the box. `edit_draft` turns a message into compose-box text with `@Name` mentions, joining newer Teams' one-`<at>`-per-word mentions into one. Messages with images can't be edited (the edit would lose them), and formatting becomes plain text. `Command::Delete` soft-deletes and shows it at once (keeping `modified_at`, so Teams' version replaces it); `Command::Undelete` brings it back. In the terminal, the message picker (`e`) gained `r` reply (the terminal can reply with a quote now), `e` edit and `d` delete (asks first; brings back a deleted one), and ↑ in an empty box edits your newest message. The window has Edit and Delete next to Reply and in the right-click menu, an "Editing your message" bar like the reply's, ↑ in an empty box, and "You deleted this message" with Undo
 - [x] Writing @mentions: `@Name` in the text for a person in `mentions` becomes `<at id="n">Name</at>` with its `mentions` entry; the longest name wins, and an `@` inside a word is left alone. `ChatMessages.members` lists who can be mentioned. Both frontends list matching members as you type `@`; the window catches ↑↓, Enter, Tab and Esc for the list with `intercept_keystrokes` before the compose box sees them
 - [x] Pasting images: `Command::Send` takes `pictures` (PNG, JPEG or GIF, at most 4 MB each), sent as `hostedContents` and shown at most 500 by 400. The terminal reads the clipboard with `wl-paste` or `xclip` (Ctrl+V), converting other types to PNG and large ones to JPEG. The window takes pasted images, dropped files and a file picker (+), checks them with the `image` crate, and shows thumbnails above the box; a failed send puts back the text and pictures
-- [ ] Try them for real: a mention notifying someone, and a pasted screenshot from both clipboards
+- [ ] Try them for real: edit, delete and undo, a mention notifying someone, and a pasted screenshot from both clipboards
 
 ## Risks and open questions
 

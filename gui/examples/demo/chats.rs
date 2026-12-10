@@ -122,6 +122,17 @@ pub fn fill(path: &Path) -> comrade_core::Result<String> {
             let (newer, older) = messages.split_at_mut(n + 4);
             quote(&mut newer[n], &older[0]);
         }
+        // One of yours near the newest, deleted, to bring back.
+        if chat == 0
+            && let Some(m) = messages
+                .iter_mut()
+                .skip(4)
+                .take(20)
+                .find(|m| m.sender.id() == Some(ME))
+        {
+            m.deleted_at = Some(m.created_at + 60_000);
+            m.modified_at = m.created_at + 60_000;
+        }
         // Reactions on every fifth, and now and then an important or
         // urgent one; the newest has both.
         for (n, m) in messages.iter_mut().enumerate() {

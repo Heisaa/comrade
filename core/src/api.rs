@@ -87,6 +87,21 @@ pub enum Command {
         /// Images under the text.
         pictures: Vec<Picture>,
     },
+    /// Change the text of one of your messages (see [`edit_draft`]). It
+    /// keeps what it quotes and its files. Sent in turn with
+    /// [`Command::Send`]s, and answered the same way, with
+    /// [`Event::Sent`].
+    Edit {
+        chat_id: String,
+        message_id: String,
+        text: String,
+        local_id: u64,
+        mentions: Vec<Person>,
+    },
+    /// Delete one of your messages; [`Event::Error`] if Teams refuses.
+    Delete { chat_id: String, message_id: String },
+    /// Bring back one of your messages you deleted.
+    Undelete { chat_id: String, message_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +172,37 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+/// One of your messages as the compose box takes it, to edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// Plain text, with mentions written `@Name`.
+    pub text: String,
+    /// Who the text mentions.
+    pub mentions: Vec<Person>,
+}
+
+/// The text of one of your messages to edit, with its mentions as you'd
+/// type them. Formatting such as bold and lists becomes plain text.
+pub fn edit_draft(row: &MessageRow) -> Draft {
+    let (text, people) = html::to_editable(&row.body_html, |id| {
+        row.mentions
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.user_id.clone())
+    });
+    Draft {
+        text,
+        mentions: people
+            .into_iter()
+            .map(|(user_id, name)| Person {
+                user_id,
+                name,
+                email: None,
+            })
+            .collect(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hit: store::SearchHit,
@@ -202,6 +248,12 @@ pub struct Message {
     /// Its reactions, one entry per emoji, in the order they were first
     /// used.
     pub reactions: Vec<Reactions>,
+    /// Yours, and comrade can edit it: not deleted, and without images
+    /// (which an edit would lose).
+    pub can_edit: bool,
+    /// Yours and not deleted. Deleted, yours can be brought back
+    /// ([`Command::Undelete`]).
+    pub can_delete: bool,
 }
 
 /// Everyone's reactions to a message with one emoji.
@@ -436,14 +488,23 @@ struct SyncState {
     again: bool,
 }
 
-/// A message waiting its turn to be sent.
+/// A message waiting its turn to be sent, or an edit.
 struct Outgoing {
     local_id: u64,
     chat_id: String,
     text: String,
-    quote: Option<String>,
     mentions: Vec<Person>,
-    pictures: Vec<Picture>,
+    what: Sending,
+}
+
+enum Sending {
+    New {
+        quote: Option<String>,
+        pictures: Vec<Picture>,
+    },
+    Edit {
+        message_id: String,
+    },
 }
 
 /// Results of background work.
@@ -485,6 +546,12 @@ enum Done {
     ImageFetched {
         url: String,
         result: Result<PathBuf>,
+    },
+    /// Deleted one of your messages, or brought it back.
+    Deleted {
+        chat_id: String,
+        undo: bool,
+        result: Result<()>,
     },
 }
 
@@ -610,12 +677,35 @@ impl Core {
                     local_id,
                     chat_id,
                     text,
-                    quote,
                     mentions,
-                    pictures,
+                    what: Sending::New { quote, pictures },
                 });
                 self.send_next();
             }
+            Command::Edit {
+                chat_id,
+                message_id,
+                text,
+                local_id,
+                mentions,
+            } => {
+                self.outbox.push_back(Outgoing {
+                    local_id,
+                    chat_id,
+                    text,
+                    mentions,
+                    what: Sending::Edit { message_id },
+                });
+                self.send_next();
+            }
+            Command::Delete {
+                chat_id,
+                message_id,
+            } => self.delete(chat_id, message_id, false),
+            Command::Undelete {
+                chat_id,
+                message_id,
+            } => self.delete(chat_id, message_id, true),
             Command::React {
                 chat_id,
                 message_id,
@@ -854,6 +944,28 @@ impl Core {
                     result: result.map_err(|e| e.to_string()),
                 });
             }
+            Done::Deleted {
+                chat_id,
+                undo,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.emit_chats().await;
+                    if self.is_open(&chat_id) {
+                        self.emit_messages().await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(chat = chat_id, undo, "deleting a message failed: {e}");
+                    let what = if undo {
+                        "bring the message back"
+                    } else {
+                        "delete the message"
+                    };
+                    self.emit(Event::Error(format!("Couldn't {what}: {e}")));
+                    self.report(&e);
+                }
+            },
         }
     }
 
@@ -930,9 +1042,8 @@ impl Core {
             local_id,
             chat_id,
             text,
-            quote,
             mentions,
-            pictures,
+            what,
         }) = self.outbox.pop_front()
         else {
             return;
@@ -940,15 +1051,40 @@ impl Core {
         self.sending = true;
         let (graph, store, _, done) = self.task_parts();
         tokio::spawn(async move {
-            let result = match sync::new_message(&text, &mentions, &pictures) {
-                Ok(message) => {
-                    sync::send_message(&graph, &store, &chat_id, &message, quote.as_deref()).await
+            let result = match what {
+                Sending::New { quote, pictures } => {
+                    match sync::new_message(&text, &mentions, &pictures) {
+                        Ok(message) => {
+                            sync::send_message(&graph, &store, &chat_id, &message, quote.as_deref())
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
-                Err(e) => Err(e),
+                Sending::Edit { message_id } => match sync::new_message(&text, &mentions, &[]) {
+                    Ok(message) => {
+                        sync::edit_message(&graph, &store, &chat_id, &message_id, message).await
+                    }
+                    Err(e) => Err(e),
+                },
             };
             let _ = done.send(Done::Sent {
                 local_id,
                 chat_id,
+                result,
+            });
+        });
+    }
+
+    /// Delete one of your messages, or bring it back.
+    fn delete(&self, chat_id: String, message_id: String, undo: bool) {
+        let (graph, store, me, done) = self.task_parts();
+        tokio::spawn(async move {
+            let result =
+                sync::delete_message(&graph, &store, &me, &chat_id, &message_id, undo).await;
+            let _ = done.send(Done::Deleted {
+                chat_id,
+                undo,
                 result,
             });
         });
@@ -1282,6 +1418,8 @@ fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message
     let mentions_you = row.mentions_of(me);
     let quote = quoted(conn, &row, me);
     let reactions = reactions(conn, &row, me);
+    let can_delete = mine && row.message_type == "message" && row.deleted_at.is_none();
+    let can_edit = can_delete && !has_images(&row.body_html);
     Message {
         row,
         event_text,
@@ -1289,7 +1427,21 @@ fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message
         mentions_you,
         quote,
         reactions,
+        can_edit,
+        can_delete,
     }
+}
+
+/// Whether a body has an `<img>`.
+fn has_images(html: &str) -> bool {
+    html.to_ascii_lowercase()
+        .match_indices("<img")
+        .any(|(at, _)| {
+            html[at + 4..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
+        })
 }
 
 /// A message's reactions by emoji, with who made them: Graph often leaves
@@ -2378,6 +2530,191 @@ mod tests {
                 "fail"
             ]
         );
+        api.shutdown().await;
+    }
+
+    fn group_chat_row() -> store::ChatRow {
+        store::ChatRow {
+            id: GROUP.into(),
+            chat_type: crate::graph::models::ChatType::Group,
+            topic: Some("Release planning".into()),
+            last_message_at: None,
+            last_read_at: None,
+        }
+    }
+
+    fn graph_message(id: &str, from: &str, html: &str, modified: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "messageType": "message",
+            "createdDateTime": "2025-12-06T05:46:40Z",
+            "lastModifiedDateTime": modified,
+            "from": {"user": {"id": from, "displayName": "Someone"}},
+            "body": {"contentType": "html", "content": html},
+            "mentions": [{"id": 0, "mentionText": "Robin",
+                "mentioned": {"user": {"id": "u-robin", "displayName": "Robin Kline"}}}],
+        })
+    }
+
+    #[tokio::test]
+    async fn edits_deletes_and_brings_back_your_messages() {
+        const MINE: &str = "1765000000001";
+        let edited = Arc::new(std::sync::Mutex::new(None::<String>));
+        let current = edited.clone();
+        let server = TestServer::start(move |req| {
+            let path = percent_encoding::percent_decode_str(&req.path)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            let me_path = format!("/v1.0/chats/{GROUP}/messages/{MINE}");
+            if path.starts_with("/v1.0/me/chats?") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else if req.method == "PATCH" && path == me_path {
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                *current.lock().unwrap() =
+                    Some(body["body"]["content"].as_str().unwrap().to_owned());
+                Reply::status(204)
+            } else if req.method == "GET" && path == me_path {
+                let html = current.lock().unwrap().clone().unwrap();
+                let message = graph_message(MINE, ME, &html, "2025-12-06T06:00:00Z");
+                Reply::json(200, &message.to_string())
+            } else if req.method == "POST"
+                && (path == format!("/v1.0/users/{ME}/chats/{GROUP}/messages/{MINE}/softDelete")
+                    || path
+                        == format!("/v1.0/users/{ME}/chats/{GROUP}/messages/{MINE}/undoSoftDelete"))
+            {
+                assert!(req.body.is_empty(), "no body: {}", req.body);
+                Reply::status(204)
+            } else if path.contains("/messages?") || path.ends_with("/members") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let store = Store::open_in_memory().unwrap();
+        let rows = [
+            graph_message(
+                MINE,
+                ME,
+                "<attachment id=\"9\"></attachment><p>old <at id=\"0\">Robin</at></p>",
+                "2025-12-06T05:46:40Z",
+            ),
+            graph_message(
+                "1765000000002",
+                "u-robin",
+                "<p>theirs</p>",
+                "2025-12-06T05:46:40Z",
+            ),
+            graph_message(
+                "1765000000003",
+                ME,
+                "<p><img src=\"https://example.com/a.png\"></p>",
+                "2025-12-06T05:46:40Z",
+            ),
+        ]
+        .map(|m| {
+            let m: crate::graph::models::ChatMessage = serde_json::from_value(m).unwrap();
+            MessageRow::from_graph(GROUP, &m).unwrap()
+        });
+        store
+            .call(move |c| {
+                store::upsert_chat(c, &group_chat_row())?;
+                store::upsert_messages(c, &rows)
+            })
+            .await
+            .unwrap();
+        let (api, mut events) = Api::start(
+            graph,
+            store,
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+            },
+        );
+        api.send(Command::OpenChat {
+            chat_id: GROUP.into(),
+        });
+        let Event::Messages(shown) =
+            next(&mut events, "messages", |e| matches!(e, Event::Messages(_))).await
+        else {
+            unreachable!()
+        };
+        let flags: Vec<(bool, bool)> = shown
+            .messages
+            .iter()
+            .map(|m| (m.can_edit, m.can_delete))
+            .collect();
+        // Yours; someone else's; yours with an image, which an edit loses.
+        assert_eq!(flags, [(true, true), (false, false), (false, true)]);
+        let draft = edit_draft(&shown.messages[0].row);
+        assert_eq!(draft.text, "old @Robin");
+        assert_eq!(draft.mentions[0].user_id, "u-robin");
+
+        // Edited: the quote's place kept, the mention sent again.
+        api.send(Command::Edit {
+            chat_id: GROUP.into(),
+            message_id: MINE.into(),
+            text: "new @Robin Kline".into(),
+            local_id: 7,
+            mentions: vec![Person {
+                user_id: "u-robin".into(),
+                name: "Robin Kline".into(),
+                email: None,
+            }],
+        });
+        let Event::Sent {
+            local_id, error, ..
+        } = next(&mut events, "edited", |e| matches!(e, Event::Sent { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!((local_id, error), (7, None));
+        let patch = server
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PATCH")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&patch.body).unwrap();
+        assert_eq!(
+            body["body"]["content"],
+            "<attachment id=\"9\"></attachment>new <at id=\"0\">Robin Kline</at>"
+        );
+        assert_eq!(body["mentions"][0]["mentioned"]["user"]["id"], "u-robin");
+        let text_of_mine = |m: &ChatMessages| {
+            let mine = m.messages.iter().find(|m| m.row.id == MINE).unwrap();
+            (mine.row.body_text.clone(), mine.row.deleted_at.is_some())
+        };
+        let mut seen = (String::new(), false);
+        next(&mut events, "edit shown", |e| {
+            if let Event::Messages(m) = e {
+                seen = text_of_mine(m);
+            }
+            seen.0 == "new Robin Kline"
+        })
+        .await;
+
+        // Deleted at once, and back.
+        api.send(Command::Delete {
+            chat_id: GROUP.into(),
+            message_id: MINE.into(),
+        });
+        next(
+            &mut events,
+            "deleted",
+            |e| matches!(e, Event::Messages(m) if text_of_mine(m) == (String::new(), true)),
+        )
+        .await;
+        api.send(Command::Undelete {
+            chat_id: GROUP.into(),
+            message_id: MINE.into(),
+        });
+        next(&mut events, "back", |e| {
+            matches!(e, Event::Messages(m) if text_of_mine(m) == ("new Robin Kline".into(), false))
+        })
+        .await;
         api.shutdown().await;
     }
 }

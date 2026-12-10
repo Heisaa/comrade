@@ -275,6 +275,70 @@ pub async fn send_message(
     store.call(move |c| store::upsert_messages(c, &[row])).await
 }
 
+/// Change the text of one of your messages, keeping what it quotes and
+/// the files attached to it, and store the new version.
+pub async fn edit_message(
+    graph: &Graph,
+    store: &Store,
+    chat_id: &str,
+    message_id: &str,
+    mut message: NewMessage,
+) -> Result<()> {
+    let (chat, id) = (chat_id.to_owned(), message_id.to_owned());
+    let old = store
+        .call(move |c| store::message(c, &chat, &id))
+        .await?
+        .ok_or_else(|| Error::Refused("that message isn't cached".into()))?;
+    // Teams marks where a quote or file goes with an `<attachment>`; the
+    // body has to keep them for them to stay.
+    let kept: String = crate::html::attachment_ids(&old.body_html)
+        .iter()
+        .map(|id| {
+            format!(
+                "<attachment id=\"{}\"></attachment>",
+                id.replace('"', "&quot;")
+            )
+        })
+        .collect();
+    message.body.content = kept + &message.body.content;
+    graph.edit_message(chat_id, message_id, &message).await?;
+    refetch_message(graph, store, chat_id, message_id).await
+}
+
+/// Delete one of your messages, or bring it back (`undo`), in Teams and
+/// in the cache.
+pub async fn delete_message(
+    graph: &Graph,
+    store: &Store,
+    user_id: &str,
+    chat_id: &str,
+    message_id: &str,
+    undo: bool,
+) -> Result<()> {
+    graph
+        .delete_message(user_id, chat_id, message_id, undo)
+        .await?;
+    if undo {
+        return refetch_message(graph, store, chat_id, message_id).await;
+    }
+    // Teams' own version comes with the change notification.
+    let (chat, id) = (chat_id.to_owned(), message_id.to_owned());
+    store
+        .call(move |c| store::mark_deleted(c, &chat, &id, timestamp::now_ms()))
+        .await
+}
+
+/// Store a message as Graph has it now.
+async fn refetch_message(
+    graph: &Graph,
+    store: &Store,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    let row = MessageRow::from_graph(chat_id, &graph.message(chat_id, message_id).await?)?;
+    store.call(move |c| store::upsert_messages(c, &[row])).await
+}
+
 /// Mark a chat read for you, in Teams and in the cache.
 pub async fn mark_read(
     graph: &Graph,

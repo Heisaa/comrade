@@ -996,6 +996,19 @@ pub fn unread_marker(conn: &Connection, chat_id: &str, my_user_id: &str) -> Resu
     Ok(newest.map(|at: i64| at - 1))
 }
 
+/// Show a message as deleted at once, as Teams' own version of it will be:
+/// no text, attachments, mentions or reactions. `modified_at` stays, so
+/// that version replaces this one when it comes.
+pub fn mark_deleted(conn: &Connection, chat_id: &str, message_id: &str, at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE messages SET deleted_at = ?3, body_html = '', body_text = '',
+           attachments = NULL, mentions = NULL, reactions = NULL
+         WHERE chat_id = ?1 AND id = ?2 AND deleted_at IS NULL",
+        params![chat_id, message_id, at],
+    )?;
+    Ok(())
+}
+
 /// A cached user's display name.
 pub fn user_name(conn: &Connection, user_id: &str) -> Result<Option<String>> {
     Ok(conn

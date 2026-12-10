@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use comrade_core::api::{
     Api, ApiOptions, ChatMessages, Command, Event, Message, Person, Picture, QUICK_REACTIONS,
-    SearchResult, SyncStatus,
+    Quoted, SearchResult, SyncStatus, edit_draft,
 };
 use comrade_core::html::{self, TargetKind};
 use comrade_core::notify::DesktopNotifier;
@@ -46,7 +46,7 @@ pub enum Focus {
     Search,
     /// The list of links, files and images, over the messages.
     Links,
-    /// Picking a message to react to.
+    /// Picking a message to react to, reply to, edit or delete.
     React,
 }
 
@@ -223,10 +223,12 @@ pub fn link_items(messages: &[Message]) -> Vec<LinkItem> {
     items
 }
 
-/// A message picked to react to, marked in the messages, with the quick
-/// reactions under them.
+/// A message picked to react to (or reply to, edit or delete), marked in
+/// the messages, with the quick reactions under them.
 pub struct Picking {
     pub message_id: String,
+    /// `d` was pressed: delete it if you say yes.
+    pub confirm_delete: bool,
     /// Where you were.
     back: Focus,
 }
@@ -239,11 +241,18 @@ fn reactable(m: &Message) -> bool {
         && m.row.sender != comrade_core::graph::models::Sender::System
 }
 
+/// Messages you can pick: those you can react to, and yours you deleted
+/// (to bring them back).
+fn pickable(m: &Message) -> bool {
+    reactable(m) || (m.mine && m.row.deleted_at.is_some())
+}
+
 pub struct Pending {
     pub local_id: u64,
     pub chat_id: String,
     pub text: String,
-    /// What went with it, back in the compose box if it fails.
+    /// What went with it, back in the compose box if it fails. An edit
+    /// has `editing`.
     pub writing: Writing,
 }
 
@@ -255,12 +264,16 @@ pub struct Writing {
     pub mentions: Vec<Person>,
     /// Images to send under the text.
     pub pictures: Vec<Picture>,
+    /// The message this replies to, quoted above it.
+    pub reply: Option<Quoted>,
+    /// This is a change to one of your messages.
+    pub editing: Option<Editing>,
 }
 
 impl Writing {
     /// Nothing but (maybe) the text.
     pub fn is_empty(&self) -> bool {
-        self.pictures.is_empty()
+        self.pictures.is_empty() && self.reply.is_none() && self.editing.is_none()
     }
 
     /// The people `text` still mentions, each once.
@@ -277,6 +290,15 @@ impl Writing {
     }
 }
 
+/// Editing one of your messages.
+#[derive(Debug)]
+pub struct Editing {
+    pub message_id: String,
+    /// What the compose box held before: back once the edit is sent or
+    /// cancelled.
+    before: Box<Saved>,
+}
+
 /// The compose box's text and what goes with it, put aside.
 #[derive(Debug, Default)]
 pub struct Saved {
@@ -289,13 +311,33 @@ impl Saved {
         self.lines.iter().all(String::is_empty) && self.writing.is_empty()
     }
 
-    /// Put a message that failed back, above the text.
-    fn put_back(self, text: &str, failed: Writing) -> Saved {
+    /// Put a message that failed back: above the text, or (an edit) in
+    /// the box with this waiting until it's done.
+    fn put_back(self, text: &str, mut failed: Writing) -> Saved {
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        if let Some(editing) = &mut failed.editing {
+            *editing.before = self;
+            return Saved {
+                lines,
+                writing: failed,
+            };
+        }
         let Saved {
             lines: now,
             writing,
         } = self;
+        if let Some(mut editing) = writing.editing {
+            // A send that failed while you edit: back in what waits.
+            let before = std::mem::take(&mut *editing.before);
+            editing.before = Box::new(before.put_back(text, failed));
+            return Saved {
+                lines: now,
+                writing: Writing {
+                    editing: Some(editing),
+                    ..writing
+                },
+            };
+        }
         lines.extend(now);
         let mut mentions = failed.mentions;
         mentions.extend(writing.mentions);
@@ -303,7 +345,12 @@ impl Saved {
         pictures.extend(writing.pictures);
         Saved {
             lines,
-            writing: Writing { mentions, pictures },
+            writing: Writing {
+                mentions,
+                pictures,
+                reply: failed.reply.or(writing.reply),
+                editing: None,
+            },
         }
     }
 }
@@ -646,10 +693,13 @@ impl Ui {
                 };
                 let pending = self.pending.remove(at);
                 if let Some(error) = error {
+                    let edit = pending.writing.editing.is_some();
                     self.restore_unsent(&chat_id, &pending.text, pending.writing);
-                    self.error = Some(format!(
-                        "Couldn't send: {error}. The message is back in its compose box."
-                    ));
+                    self.error = Some(if edit {
+                        format!("Couldn't save the edit: {error}. It's back in its compose box.")
+                    } else {
+                        format!("Couldn't send: {error}. The message is back in its compose box.")
+                    });
                 }
             }
             Event::SearchResults { query, results } => {
@@ -887,6 +937,9 @@ impl Ui {
         // Any key dismisses the last error.
         self.error = None;
         self.notice = None;
+        if self.answer_delete(key, api) {
+            return;
+        }
         if self.focus == Focus::Compose && self.mention_key(key) {
             return;
         }
@@ -925,13 +978,38 @@ impl Ui {
                 Focus::Compose => self.compose_action(action, api),
                 Focus::Search => self.search_action(action, api),
                 Focus::Links => self.links_action(action, api),
-                Focus::React => self.pick_action(action),
+                Focus::React => self.pick_action(action, api),
             },
         }
     }
 
+    /// "Delete this message?": y deletes it, any other key doesn't.
+    fn answer_delete(&mut self, key: KeyEvent, api: &Api) -> bool {
+        let Some(picking) = self.picking.as_mut().filter(|p| p.confirm_delete) else {
+            return false;
+        };
+        picking.confirm_delete = false;
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if plain && matches!(key.code, KeyCode::Char('y' | 'Y')) {
+            let message_id = picking.message_id.clone();
+            self.close_picking();
+            if let Some(open) = &self.open {
+                api.send(Command::Delete {
+                    chat_id: open.id.clone(),
+                    message_id,
+                });
+            }
+        }
+        true
+    }
+
     fn compose_action(&mut self, action: Action, api: &Api) {
         match action {
+            // Esc cancels an edit or a reply before it leaves.
+            Action::ComposeBack if self.writing.editing.is_some() => self.cancel_edit(),
+            Action::ComposeBack if self.writing.reply.is_some() => self.writing.reply = None,
             Action::ComposeBack => self.focus = self.left_pane(),
             Action::ComposeToMessages => self.focus = Focus::Messages,
             Action::Newline => {
@@ -947,15 +1025,27 @@ impl Ui {
     }
 
     /// A key the compose box takes as it is. In an empty box, Backspace
-    /// takes the last image away.
+    /// takes the last image away and Up edits your last message.
     fn compose_typing(&mut self, key: KeyEvent) {
-        if key.modifiers.is_empty()
-            && key.code == KeyCode::Backspace
-            && self.compose.is_empty()
-            && !self.writing.pictures.is_empty()
-        {
-            self.writing.pictures.pop();
-            return;
+        if key.modifiers.is_empty() && self.compose.is_empty() {
+            match key.code {
+                KeyCode::Backspace if !self.writing.pictures.is_empty() => {
+                    self.writing.pictures.pop();
+                    return;
+                }
+                KeyCode::Up if self.writing.is_empty() => {
+                    let newest = self
+                        .open
+                        .as_ref()
+                        .and_then(|o| o.messages.iter().rev().find(|m| m.can_edit))
+                        .map(|m| m.row.id.clone());
+                    if let Some(id) = newest {
+                        self.start_editing(&id);
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
         self.compose.input(key);
         self.update_mention();
@@ -1062,6 +1152,10 @@ impl Ui {
     /// to [`Ui::on_pasted`].
     fn paste_image(&mut self) {
         let Some(open) = &self.open else { return };
+        if self.writing.editing.is_some() {
+            self.error = Some("An edit can't add images. Send them in a new message.".into());
+            return;
+        }
         let Some(done) = self.clipboard.clone() else {
             return;
         };
@@ -1070,6 +1164,84 @@ impl Ui {
         tokio::spawn(async move {
             let _ = done.send((chat_id, clipboard::image().await));
         });
+    }
+
+    /// Edit one of your messages in the compose box. What was there waits
+    /// until the edit is sent or cancelled.
+    fn start_editing(&mut self, message_id: &str) {
+        let Some(m) = self
+            .open
+            .as_ref()
+            .and_then(|o| o.messages.iter().find(|m| m.row.id == message_id))
+        else {
+            return;
+        };
+        if !m.can_edit {
+            if m.mine && m.row.deleted_at.is_none() {
+                self.error =
+                    Some("comrade can't edit a message with images: they'd be lost.".into());
+            }
+            return;
+        }
+        if self
+            .writing
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.message_id == message_id)
+        {
+            self.focus = Focus::Compose;
+            return;
+        }
+        let draft = edit_draft(&m.row);
+        let before = self.take_compose();
+        self.compose = compose_box(draft.text.lines().map(str::to_owned).collect());
+        self.writing = Writing {
+            mentions: draft.mentions,
+            editing: Some(Editing {
+                message_id: message_id.to_owned(),
+                before: Box::new(before),
+            }),
+            ..Writing::default()
+        };
+        self.focus = Focus::Compose;
+    }
+
+    /// Put back what the compose box held before the edit.
+    fn cancel_edit(&mut self) {
+        let Some(editing) = self.writing.editing.take() else {
+            return;
+        };
+        let Saved { lines, writing } = *editing.before;
+        self.compose = compose_box(lines);
+        self.writing = writing;
+        self.mention = None;
+    }
+
+    /// Reply to a message: it's quoted above what you write.
+    fn start_reply(&mut self, message_id: &str) {
+        let Some(m) = self
+            .open
+            .as_ref()
+            .and_then(|o| o.messages.iter().find(|m| m.row.id == message_id))
+        else {
+            return;
+        };
+        if self.writing.editing.is_some() {
+            self.error = Some("You're editing a message: send the edit or cancel it first.".into());
+            return;
+        }
+        let text = html::to_text(&m.row.body_html);
+        let mut preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if preview.is_empty() && !m.row.attachments.is_empty() {
+            preview = "File".into();
+        }
+        self.writing.reply = Some(Quoted {
+            message_id: Some(message_id.to_owned()),
+            sender: m.row.sender.name().map(str::to_owned),
+            mine: m.mine,
+            preview,
+        });
+        self.focus = Focus::Compose;
     }
 
     /// Take what's in the compose box, leaving it empty.
@@ -1138,7 +1310,7 @@ impl Ui {
     /// Pick a message to react to: this one, or the newest you can see.
     fn start_picking(&mut self, message_id: Option<String>) {
         let Some(open) = &self.open else { return };
-        let can = |id: &str| open.messages.iter().any(|m| m.row.id == id && reactable(m));
+        let can = |id: &str| open.messages.iter().any(|m| m.row.id == id && pickable(m));
         let id = match message_id {
             Some(id) => Some(id).filter(|id| can(id)),
             None => {
@@ -1155,7 +1327,7 @@ impl Ui {
                         .find(|id| can(id))
                 });
                 on_screen.or_else(|| {
-                    let newest = open.messages.iter().rev().find(|m| reactable(m));
+                    let newest = open.messages.iter().rev().find(|m| pickable(m));
                     newest.map(|m| m.row.id.clone())
                 })
             }
@@ -1165,32 +1337,61 @@ impl Ui {
             Some(picking) => picking.back,
             None => self.focus,
         };
-        self.picking = Some(Picking { message_id, back });
+        self.picking = Some(Picking {
+            message_id,
+            confirm_delete: false,
+            back,
+        });
         self.focus = Focus::React;
     }
 
-    fn pick_action(&mut self, action: Action) {
+    fn pick_action(&mut self, action: Action, api: &Api) {
         let (Some(open), Some(picking)) = (&self.open, &mut self.picking) else {
             return;
         };
-        let reactable: Vec<&str> = open
-            .messages
-            .iter()
-            .filter(|m| reactable(m))
-            .map(|m| m.row.id.as_str())
-            .collect();
-        let at = reactable.iter().position(|id| *id == picking.message_id);
-        let to = match (action, at) {
-            (Action::PickOlder, Some(at)) => at.checked_sub(1),
-            (Action::PickNewer, Some(at)) => Some(at + 1),
-            (Action::CloseReact, _) => {
-                self.close_picking();
-                return;
-            }
-            _ => None,
+        let id = picking.message_id.clone();
+        let Some(m) = open.messages.iter().find(|m| m.row.id == id) else {
+            return;
         };
-        if let Some(id) = to.and_then(|to| reactable.get(to)) {
-            picking.message_id = (*id).to_owned();
+        let deleted = m.row.deleted_at.is_some();
+        match action {
+            Action::CloseReact => self.close_picking(),
+            Action::PickReply if !deleted => {
+                self.close_picking();
+                self.start_reply(&id);
+            }
+            Action::PickEdit if m.can_edit => {
+                self.close_picking();
+                self.start_editing(&id);
+            }
+            Action::PickEdit => self.start_editing(&id),
+            Action::PickDelete if m.mine && deleted => {
+                let chat_id = open.id.clone();
+                self.close_picking();
+                api.send(Command::Undelete {
+                    chat_id,
+                    message_id: id,
+                });
+            }
+            Action::PickDelete if m.can_delete => picking.confirm_delete = true,
+            Action::PickOlder | Action::PickNewer => {
+                let pickable: Vec<&str> = open
+                    .messages
+                    .iter()
+                    .filter(|m| pickable(m))
+                    .map(|m| m.row.id.as_str())
+                    .collect();
+                let at = pickable.iter().position(|p| *p == id);
+                let to = match (action, at) {
+                    (Action::PickOlder, Some(at)) => at.checked_sub(1),
+                    (_, Some(at)) => Some(at + 1),
+                    _ => None,
+                };
+                if let Some(id) = to.and_then(|to| pickable.get(to)) {
+                    picking.message_id = (*id).to_owned();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1203,11 +1404,17 @@ impl Ui {
         let Some(&(emoji, _)) = QUICK_REACTIONS.get(index) else {
             return;
         };
-        let mine = open
+        let Some(m) = open
             .messages
             .iter()
             .find(|m| m.row.id == picking.message_id)
-            .is_some_and(|m| m.reactions.iter().any(|r| r.mine && r.emoji == emoji));
+        else {
+            return;
+        };
+        if !reactable(m) {
+            return;
+        }
+        let mine = m.reactions.iter().any(|r| r.mine && r.emoji == emoji);
         let message_id = picking.message_id.clone();
         self.close_picking();
         self.react(message_id, emoji.to_owned(), !mine, api);
@@ -1456,13 +1663,14 @@ impl Ui {
         }
     }
 
-    /// Send what's in the compose box.
+    /// Send what's in the compose box, or save the edit.
     fn send(&mut self, api: &Api) {
         let Some(open) = &mut self.open else { return };
         let text = self.compose.lines().join("\n");
         let text = text.trim_end().trim_start_matches('\n').to_owned();
-        // Images can go alone.
-        if text.trim().is_empty() && self.writing.pictures.is_empty() {
+        let editing = self.writing.editing.is_some();
+        // Images can go alone; an edit needs text.
+        if text.trim().is_empty() && (editing || self.writing.pictures.is_empty()) {
             return;
         }
         self.last_local_id += 1;
@@ -1470,27 +1678,45 @@ impl Ui {
         let chat_id = open.id.clone();
         let mut writing = std::mem::take(&mut self.writing);
         writing.mentions = writing.mentioned(&text);
-        api.send(Command::Send {
-            chat_id: chat_id.clone(),
-            text: text.clone(),
-            local_id,
-            quote: None,
-            mentions: writing.mentions.clone(),
-            pictures: writing.pictures.clone(),
-        });
+        let mentions = writing.mentions.clone();
+        let next = match &mut writing.editing {
+            Some(editing) => {
+                api.send(Command::Edit {
+                    chat_id: chat_id.clone(),
+                    message_id: editing.message_id.clone(),
+                    text: text.clone(),
+                    local_id,
+                    mentions,
+                });
+                std::mem::take(&mut *editing.before)
+            }
+            None => {
+                api.send(Command::Send {
+                    chat_id: chat_id.clone(),
+                    text: text.clone(),
+                    local_id,
+                    quote: writing.reply.as_ref().and_then(|q| q.message_id.clone()),
+                    mentions,
+                    pictures: writing.pictures.clone(),
+                });
+                Saved::default()
+            }
+        };
         self.pending.push(Pending {
             local_id,
             chat_id,
             text,
             writing,
         });
-        self.compose = compose_box(Vec::new());
+        self.compose = compose_box(next.lines);
+        self.writing = next.writing;
         self.mention = None;
         open.scroll = 0;
     }
 
     /// Put a message that failed to send back where it was written, above
-    /// anything written since.
+    /// anything written since; an edit takes the box again, and what's
+    /// there waits.
     fn restore_unsent(&mut self, chat_id: &str, text: &str, failed: Writing) {
         if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
             let Saved { lines, writing } = self.take_compose().put_back(text, failed);
@@ -1810,6 +2036,8 @@ mod tests {
             mentions_you: Vec::new(),
             quote: None,
             reactions: Vec::new(),
+            can_edit: mine,
+            can_delete: mine,
         }
     }
 
@@ -2230,6 +2458,163 @@ mod tests {
             name: name.into(),
             email: None,
         }
+    }
+
+    #[tokio::test]
+    async fn reply_edit_and_delete_by_picking() {
+        let (api, mut sent) = Api::detached();
+        let mut terminal = terminal();
+        let key = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let code = KeyEvent::from;
+        let picked = |ui: &Ui| ui.picking.as_ref().map(|p| p.message_id.clone());
+
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        open(&mut ui, &api, 0);
+        let chat = ui.open.as_mut().unwrap();
+        let mut gone = message("3", 3_000, true, "<p>oops</p>");
+        gone.row.deleted_at = Some(3_500);
+        gone.can_edit = false;
+        gone.can_delete = false;
+        chat.messages = vec![
+            message("1", 1_000, false, "<p>Lunch at noon?</p>"),
+            message("2", 2_000, true, "<p>Sounds good</p>"),
+            gone,
+        ];
+        chat.version += 1;
+        ui.compose.insert_str("half a thought");
+        ui.focus = Focus::Messages;
+        screen_of(&mut terminal, &mut ui);
+        while sent.try_recv().is_ok() {}
+
+        // Your deleted message: you can only bring it back.
+        ui.on_key(key('e'), &api);
+        assert_eq!(picked(&ui), Some("3".into()));
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(shown.contains(" d bring back  ↑↓ message"), "{shown}");
+        assert!(!shown.contains("React") && !shown.contains("reply"));
+        ui.on_key(key('1'), &api);
+        assert!(sent.try_recv().is_err(), "no reacting to it");
+        // Yours: reply, edit and delete. Robin's: reply.
+        ui.on_key(key('k'), &api);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains(" r reply  e edit  d delete  ↑↓ message"),
+            "{shown}"
+        );
+        ui.on_key(key('k'), &api);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains(" r reply  ↑↓ message  Esc cancel"),
+            "{shown}"
+        );
+        ui.on_key(key('e'), &api);
+        assert_eq!(ui.focus, Focus::React, "not yours to edit");
+
+        // Delete asks first: n keeps it, y deletes it.
+        ui.on_key(key('j'), &api);
+        ui.on_key(key('d'), &api);
+        assert!(screen_of(&mut terminal, &mut ui).contains("Delete this message? y deletes it"));
+        ui.on_key(key('n'), &api);
+        assert!(sent.try_recv().is_err());
+        assert_eq!((ui.focus, picked(&ui)), (Focus::React, Some("2".into())));
+        ui.on_key(key('d'), &api);
+        ui.on_key(key('y'), &api);
+        let delete = |id: &str| Command::Delete {
+            chat_id: "a".into(),
+            message_id: id.into(),
+        };
+        assert_eq!(sent.try_recv().unwrap(), delete("2"));
+        assert_eq!(ui.focus, Focus::Messages);
+        // …and d brings yours back.
+        ui.on_key(key('e'), &api);
+        ui.on_key(key('d'), &api);
+        assert_eq!(
+            sent.try_recv().unwrap(),
+            Command::Undelete {
+                chat_id: "a".into(),
+                message_id: "3".into(),
+            }
+        );
+
+        // e e: edit. Its text takes the compose box and the draft waits;
+        // Esc puts the draft back.
+        for c in "eke".chars() {
+            ui.on_key(key(c), &api);
+        }
+        assert_eq!(ui.focus, Focus::Compose);
+        assert_eq!(ui.compose.lines(), ["Sounds good"]);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(shown.contains("✎ Editing · Esc cancels"), "{shown}");
+        assert!(shown.contains("⏎ save"), "{shown}");
+        ui.on_key(code(KeyCode::Esc), &api);
+        assert_eq!(ui.compose.lines(), ["half a thought"]);
+        assert!(ui.writing.editing.is_none());
+        assert_eq!(ui.focus, Focus::Compose, "Esc only cancelled the edit");
+
+        // Saved: the draft is back at once. It fails: the edit comes back,
+        // and the draft waits again.
+        ui.on_key(code(KeyCode::Tab), &api);
+        for c in "eke!".chars() {
+            ui.on_key(key(c), &api);
+        }
+        ui.on_key(code(KeyCode::Enter), &api);
+        let Command::Edit {
+            message_id,
+            text,
+            local_id,
+            ..
+        } = sent.try_recv().unwrap()
+        else {
+            panic!("not an edit");
+        };
+        assert_eq!((message_id.as_str(), text.as_str()), ("2", "Sounds good!"));
+        assert_eq!(ui.compose.lines(), ["half a thought"]);
+        assert!(screen_of(&mut terminal, &mut ui).contains("saving edit… Sounds good!"));
+        ui.on_event(
+            Event::Sent {
+                local_id,
+                chat_id: "a".into(),
+                error: Some("Forbidden".into()),
+            },
+            &api,
+        );
+        assert_eq!(ui.compose.lines(), ["Sounds good!"]);
+        assert_eq!(ui.writing.editing.as_ref().unwrap().message_id, "2");
+        assert!(
+            ui.error
+                .as_deref()
+                .unwrap()
+                .starts_with("Couldn't save the edit: Forbidden")
+        );
+        ui.on_key(code(KeyCode::Esc), &api);
+        assert_eq!(ui.compose.lines(), ["half a thought"]);
+
+        // r: a reply, quoting the message until it's sent.
+        ui.on_key(code(KeyCode::Tab), &api);
+        for c in "ekkr".chars() {
+            ui.on_key(key(c), &api);
+        }
+        assert_eq!(ui.focus, Focus::Compose);
+        let shown = screen_of(&mut terminal, &mut ui);
+        assert!(
+            shown.contains("↩ Replying to Robin Kline  Lunch at noon? · Esc cancels"),
+            "{shown}"
+        );
+        ui.on_key(code(KeyCode::Enter), &api);
+        let Command::Send { text, quote, .. } = sent.try_recv().unwrap() else {
+            panic!("not sent");
+        };
+        assert_eq!(
+            (text.as_str(), quote.as_deref()),
+            ("half a thought", Some("1"))
+        );
+        assert!(ui.writing.reply.is_none() && ui.compose.is_empty());
+
+        // Up in the empty box edits your newest message.
+        ui.on_key(code(KeyCode::Up), &api);
+        assert_eq!(ui.writing.editing.as_ref().unwrap().message_id, "2");
+        assert_eq!(ui.compose.lines(), ["Sounds good"]);
     }
 
     #[tokio::test]

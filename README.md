@@ -8,7 +8,7 @@ Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
 mark unread, key bindings, links and an Arch package (M4). The desktop
 window (M5) is in progress: see [Desktop window](#desktop-window). Both
-write @mentions and send pictures.
+edit and delete your messages, write @mentions and send pictures.
 
 ## Try it
 
@@ -62,8 +62,9 @@ write @mentions and send pictures.
    | u | Mark read or unread | Mark unread, back to the list | |
    | / | Search | Search | |
    | o | Links, files and images in the open chat | Same | |
-   | e / + | | React: pick a message | |
+   | e / + | | Pick a message: react, reply, edit, delete | |
    | Ctrl+V | | | Attach the image on the clipboard |
+   | ↑ | | | In an empty box: edit your newest message |
    | Tab | Write | Write | Scroll with j/k |
    | Esc / ← / h | | Back to the chat list | Back to the chat list (Esc) |
    | r, Ctrl+R | Fetch what changed (catch-up sync) | Same | Ctrl+R only |
@@ -102,6 +103,16 @@ write @mentions and send pictures.
    numbered. ↑↓ pick another message, 1 to 6 react (or take a reaction of
    yours away, shown in the accent colour), and Esc cancels. Your reaction
    shows at once, and goes again with an error if Teams refuses it.
+
+   The picked message can also be replied to, edited or deleted: the line
+   under the reactions shows which of these apply. `r` replies, quoting it
+   above the compose box until you send (Esc drops the quote). `e` edits one
+   of your messages: its text goes into the compose box under "Editing", and
+   Enter saves it. What you were writing waits until you save or press Esc.
+   An edit makes any formatting plain text, and messages with images can't
+   be edited. `d` deletes one of your messages after asking, and on one you
+   deleted, brings it back. ↑ in an empty compose box edits your newest
+   message.
 
    To mention someone, type `@` and the start of their name: the chat's
    members who match are listed above the compose box. ↑↓ choose, and Tab or
@@ -152,15 +163,16 @@ The refresh token is kept in the Secret Service keyring, or in
 The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
-copying text, the compose box, replying to a message with a quote,
-mentions, pictures, marking chats read and unread, key bindings, desktop
-notifications and the status line work; search and the list of links and
-images don't yet.
+copying text, the compose box, replying to a message with a quote, editing
+and deleting your messages, mentions, pictures, marking chats read and
+unread, key bindings, desktop notifications and the status line work;
+search and the list of links and images don't yet.
 
 | Key | Does |
 | --- | --- |
 | Enter / Shift+Enter | send / new line |
-| Esc | stop replying |
+| Esc | stop replying or editing |
+| ↑ in an empty compose box | edit your newest message |
 | Ctrl+V | paste text, or attach the image on the clipboard |
 | Alt+↓ / Alt+↑, Ctrl+PgDn / Ctrl+PgUp | next / previous chat |
 | Ctrl+U | mark the open chat unread (or read again) |
@@ -175,8 +187,15 @@ or write in it. The keys can be changed in `[keys.gui]`; see [Keys](#keys).
 To reply to a message, point at it and click Reply (or right-click it): it's
 quoted above the compose box until you send, and × or Esc drops it. A reply
 shows what it quotes above its text, as in Teams; click the quote to go to the
-message, if it's loaded. The terminal shows quotes too, on a line above the
-reply, but can't reply with one yet.
+message, if it's loaded. In the terminal, `e` then `r` replies with a quote.
+
+Point at one of your messages for Edit and Delete next to Reply (or
+right-click it). Edit puts its text in the compose box under "Editing your
+message"; Enter saves it, and × or Esc goes back to what you were writing.
+↑ in an empty compose box edits your newest message, as in Teams. An edit
+makes any formatting plain text, and messages with images can't be edited.
+Delete takes the message away at once; it then reads "You deleted this
+message", with Undo to bring it back.
 
 Type `@` and the start of a name to mention someone: the chat's members who
 match are listed above the compose box. ↑↓ choose, and Enter, Tab or a
@@ -280,7 +299,7 @@ write = ["i", "tab", "shift+tab"]
 mark_unread = ["u"]
 find = ["/"]                         # open the search
 open_link = ["o"]                    # list the open chat's links, files and images
-react = ["e", "+"]                   # pick a message to react to
+react = ["e", "+"]                   # pick a message to react to, reply to, edit or delete
 
 [keys.compose]          # while writing
 send = ["enter"]
@@ -304,10 +323,13 @@ down = ["down", "j", "ctrl+n"]
 open = ["enter", "o"]
 close = ["esc", "q"]
 
-[keys.pick]             # picking a message to react to; 1 to 6 react
+[keys.pick]             # a picked message; 1 to 6 react
 older = ["up", "k"]
 newer = ["down", "j"]
 close = ["esc", "q"]
+reply = ["r"]
+edit = ["e"]                         # your own messages
+delete = ["d"]                       # asks first; on your deleted message, brings it back
 
 [keys.gui]              # the desktop window; the terminal doesn't read it
 quit = ["ctrl+q"]
