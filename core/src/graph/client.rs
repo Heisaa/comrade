@@ -94,9 +94,16 @@ impl Graph {
     }
 
     /// Post a message to a chat. `html` must already be safe HTML.
-    pub async fn send_message(&self, chat_id: &str, html: &str) -> Result<ChatMessage> {
+    /// Send an HTML message; with `quote`, as a reply that quotes that
+    /// message above it, as Teams' "Reply" does.
+    pub async fn send_message(
+        &self,
+        chat_id: &str,
+        html: &str,
+        quote: Option<&str>,
+    ) -> Result<ChatMessage> {
         #[derive(Serialize)]
-        struct Body<'a> {
+        struct Message<'a> {
             body: Content<'a>,
         }
         #[derive(Serialize)]
@@ -105,17 +112,39 @@ impl Graph {
             content_type: &'a str,
             content: &'a str,
         }
-        let url = self.urls.send_message(chat_id);
-        let body = Body {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply<'a> {
+            message_ids: [&'a str; 1],
+            reply_message: Message<'a>,
+        }
+        let message = Message {
             body: Content {
                 content_type: "html",
                 content: html,
             },
         };
-        let response = self
-            .send(Method::POST, &url, Some(&body), Retry::OnlyIfRefused)
-            .await?;
-        decode(response, &url).await
+        let (url, response) = match quote {
+            None => {
+                let url = self.urls.send_message(chat_id);
+                let response = self
+                    .send(Method::POST, &url, Some(&message), Retry::OnlyIfRefused)
+                    .await;
+                (url, response)
+            }
+            Some(id) => {
+                let url = self.urls.reply_with_quote(chat_id);
+                let reply = Reply {
+                    message_ids: [id],
+                    reply_message: message,
+                };
+                let response = self
+                    .send(Method::POST, &url, Some(&reply), Retry::OnlyIfRefused)
+                    .await;
+                (url, response)
+            }
+        };
+        decode(response?, &url).await
     }
 
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -409,7 +438,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let graph = graph_for(&server, &dir).await;
         let err = graph
-            .send_message("19:a@thread.v2", "<p>hi</p>")
+            .send_message("19:a@thread.v2", "<p>hi</p>", None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Graph { status: 504, .. }), "{err:?}");

@@ -237,6 +237,9 @@ pub struct Attachment {
     pub content_type: Option<String>,
     pub content_url: Option<String>,
     pub name: Option<String>,
+    /// A quote's JSON, in a string: the quoted message's id, sender and
+    /// text in short. Cards keep theirs here too.
+    pub content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

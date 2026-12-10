@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::graph::models::{Chat, ChatMessage, ChatType, ConversationMember, Sender};
+use crate::graph::models::{Chat, ChatMessage, ChatType, ConversationMember, IdentitySet, Sender};
 use crate::timestamp::{parse_ms, parse_opt_ms};
 use crate::{Error, Result};
 use crate::{html, system_event};
@@ -218,6 +218,53 @@ pub struct AttachmentRow {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// What a quote quotes. Missing in replies cached before comrade kept
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<Quote>,
+}
+
+/// The message a reply quotes, as Teams keeps it with the reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// Its text in short, on one line.
+    #[serde(default)]
+    pub preview: String,
+}
+
+impl Quote {
+    /// From a `messageReference` attachment's content: JSON in a string.
+    fn from_graph(content: &serde_json::Value) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reference {
+            message_id: Option<String>,
+            message_preview: Option<String>,
+            message_sender: Option<IdentitySet>,
+        }
+        let reference: Reference = match content {
+            serde_json::Value::String(json) => serde_json::from_str(json).ok()?,
+            other => serde_json::from_value(other.clone()).ok()?,
+        };
+        let sender = Sender::from_identity_set(reference.message_sender.as_ref());
+        Some(Self {
+            message_id: reference.message_id,
+            sender_id: sender.id().map(str::to_owned),
+            sender: sender.name().map(str::to_owned),
+            preview: one_line(reference.message_preview.as_deref().unwrap_or_default()),
+        })
+    }
+}
+
+/// Text on one line: each run of spaces and line breaks as one space.
+pub fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,10 +291,15 @@ impl AttachmentRow {
         } else {
             AttachmentKind::Other
         };
+        let quote = match (kind, &a.content) {
+            (AttachmentKind::Quote, Some(content)) => Quote::from_graph(content),
+            _ => None,
+        };
         Self {
             kind,
             name: a.name.clone(),
             url: a.content_url.clone(),
+            quote,
         }
     }
 
@@ -674,6 +726,14 @@ pub fn messages_before(
         MessageRow::from_sql,
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One message, if it's cached.
+pub fn message(conn: &Connection, chat_id: &str, id: &str) -> Result<Option<MessageRow>> {
+    let mut stmt = conn.prepare_cached("SELECT * FROM messages WHERE chat_id = ?1 AND id = ?2")?;
+    Ok(stmt
+        .query_row(params![chat_id, id], MessageRow::from_sql)
+        .optional()?)
 }
 
 /// Every message created at or after `from`, oldest first.

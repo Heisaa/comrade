@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::graph::Graph;
 use crate::push::{Push, PushEvent, PushOptions, PushStatus};
 use crate::store::{self, ChatSummary, MessageRow, Store};
-use crate::{Error, Result, open, sync, timestamp};
+use crate::{Error, Result, html, open, sync, timestamp};
 
 /// Chats fetched at the same time. Graph allows one request per second per
 /// chat, so parallel fetches are for different chats.
@@ -28,6 +28,9 @@ const PAGE: u32 = 50;
 const SEARCH_LIMIT: u32 = 200;
 /// Messages shown above a search hit.
 const SEARCH_CONTEXT: u32 = 5;
+/// The most characters of a quoted message's text kept for its preview,
+/// when comrade takes it from the message itself.
+const QUOTE_PREVIEW: usize = 300;
 
 pub struct ApiOptions {
     /// Your Entra user ID, from `GET /me`.
@@ -68,6 +71,9 @@ pub enum Command {
         chat_id: String,
         text: String,
         local_id: u64,
+        /// The id of a message in the chat to quote above the text: a
+        /// reply, as Teams' "Reply" sends.
+        quote: Option<String>,
     },
 }
 
@@ -148,6 +154,21 @@ pub struct Message {
     pub mine: bool,
     /// The body's `<at>` tags that mention you (or everyone).
     pub mentions_you: Vec<i64>,
+    /// The message it replies to, quoted above its text.
+    pub quote: Option<Quoted>,
+}
+
+/// The message a reply quotes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quoted {
+    /// Its id; `None` if Teams didn't say.
+    pub message_id: Option<String>,
+    /// Who wrote it; `None` if Teams didn't say.
+    pub sender: Option<String>,
+    /// You wrote it.
+    pub mine: bool,
+    /// Its text in short, on one line.
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +337,7 @@ struct Core {
     fetches: Fetches,
     sync: SyncState,
     /// Messages waiting to be sent: (local ID, chat ID, text).
-    outbox: VecDeque<(u64, String, String)>,
+    outbox: VecDeque<Outgoing>,
     sending: bool,
     images: PathBuf,
     /// Images downloaded at once for showing in messages.
@@ -355,6 +376,14 @@ struct SyncState {
     failed: usize,
     /// Asked for while running: sync once more afterwards.
     again: bool,
+}
+
+/// A message waiting its turn to be sent.
+struct Outgoing {
+    local_id: u64,
+    chat_id: String,
+    text: String,
+    quote: Option<String>,
 }
 
 /// Results of background work.
@@ -503,8 +532,14 @@ impl Core {
                 chat_id,
                 text,
                 local_id,
+                quote,
             } => {
-                self.outbox.push_back((local_id, chat_id, text));
+                self.outbox.push_back(Outgoing {
+                    local_id,
+                    chat_id,
+                    text,
+                    quote,
+                });
                 self.send_next();
             }
             Command::MarkRead { chat_id } => self.mark(chat_id, false).await,
@@ -788,13 +823,20 @@ impl Core {
         if self.sending {
             return;
         }
-        let Some((local_id, chat_id, text)) = self.outbox.pop_front() else {
+        let Some(Outgoing {
+            local_id,
+            chat_id,
+            text,
+            quote,
+        }) = self.outbox.pop_front()
+        else {
             return;
         };
         self.sending = true;
         let (graph, store, _, done) = self.task_parts();
         tokio::spawn(async move {
-            let result = sync::send_message(&graph, &store, &chat_id, &text).await;
+            let result =
+                sync::send_message(&graph, &store, &chat_id, &text, quote.as_deref()).await;
             let _ = done.send(Done::Sent {
                 local_id,
                 chat_id,
@@ -1039,12 +1081,47 @@ fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message
     .then(|| store::describe_event(conn, &row, Some(me)));
     let mine = row.sender.id() == Some(me);
     let mentions_you = row.mentions_of(me);
+    let quote = quoted(conn, &row, me);
     Message {
         row,
         event_text,
         mine,
         mentions_you,
+        quote,
     }
+}
+
+/// What a reply quotes: as Teams keeps it with the reply or, in a reply
+/// cached before comrade kept that, from the quoted message if it's cached.
+/// Teams puts an `<attachment id>` in the body where the quote goes, with
+/// the quoted message's id.
+fn quoted(conn: &rusqlite::Connection, row: &MessageRow, me: &str) -> Option<Quoted> {
+    let attachment = row
+        .attachments
+        .iter()
+        .find(|a| a.kind == store::AttachmentKind::Quote)?;
+    let quote = match &attachment.quote {
+        Some(quote) => quote.clone(),
+        None => html::attachment_ids(&row.body_html)
+            .into_iter()
+            .find_map(|id| store::message(conn, &row.chat_id, &id).ok().flatten())
+            .filter(|original| !original.body_text.is_empty())
+            .map(|original| store::Quote {
+                message_id: Some(original.id.clone()),
+                sender_id: original.sender.id().map(str::to_owned),
+                sender: original.sender.name().map(str::to_owned),
+                preview: store::one_line(&original.body_text)
+                    .chars()
+                    .take(QUOTE_PREVIEW)
+                    .collect(),
+            })?,
+    };
+    Some(Quoted {
+        mine: quote.sender_id.as_deref() == Some(me),
+        message_id: quote.message_id,
+        sender: quote.sender,
+        preview: quote.preview,
+    })
 }
 
 #[cfg(test)]
@@ -1552,6 +1629,71 @@ mod tests {
     }
 
     #[test]
+    fn quotes_in_replies_cached_before_comrade_kept_them() {
+        use crate::graph::models::Sender;
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        store::prepare(&mut c).unwrap();
+        let row = |id: &str, html: &str, text: &str| MessageRow {
+            chat_id: ONE.into(),
+            id: id.into(),
+            message_type: "message".into(),
+            sender: Sender::User {
+                id: Some("u2".into()),
+                name: Some("Robin Kline".into()),
+            },
+            created_at: 1,
+            modified_at: 1,
+            edited_at: None,
+            deleted_at: None,
+            reply_to_id: None,
+            body_html: html.into(),
+            body_text: text.into(),
+            attachments: Vec::new(),
+            event_detail: None,
+            mentions: Vec::new(),
+        };
+        let quote = store::AttachmentRow {
+            kind: store::AttachmentKind::Quote,
+            name: None,
+            url: None,
+            quote: None,
+        };
+        let original = row(
+            "1",
+            "<p>the plan</p><p>for today</p>",
+            "the plan\nfor today",
+        );
+        store::upsert_messages(&mut c, &[original]).unwrap();
+        let mut reply = row("2", r#"<attachment id="1"></attachment><p>yes</p>"#, "yes");
+        reply.attachments = vec![quote.clone()];
+        assert_eq!(
+            to_message(&c, reply.clone(), ME).quote,
+            Some(Quoted {
+                message_id: Some("1".into()),
+                sender: Some("Robin Kline".into()),
+                mine: false,
+                preview: "the plan for today".into(),
+            })
+        );
+        // Not cached: no quote.
+        reply.body_html = r#"<attachment id="9"></attachment><p>yes</p>"#.into();
+        assert_eq!(to_message(&c, reply, ME).quote, None);
+        // Kept with the reply: as Teams kept it.
+        let mut reply = row("3", r#"<attachment id="1"></attachment><p>ok</p>"#, "ok");
+        reply.attachments = vec![store::AttachmentRow {
+            quote: Some(store::Quote {
+                message_id: Some("1".into()),
+                sender_id: Some(ME.into()),
+                sender: Some("Megan Bowen".into()),
+                preview: "the plan".into(),
+            }),
+            ..quote
+        }];
+        let quoted = to_message(&c, reply, ME).quote.unwrap();
+        assert_eq!((quoted.preview.as_str(), quoted.mine), ("the plan", true));
+    }
+
+    #[test]
     fn notification_text() {
         use crate::graph::models::Sender;
         let mut c = rusqlite::Connection::open_in_memory().unwrap();
@@ -1636,17 +1778,38 @@ mod tests {
                 if html.contains("fail") {
                     return Reply::status(504);
                 }
-                let id = if html.starts_with("first") {
-                    "1765000000001"
-                } else {
-                    "1765000000002"
-                };
                 let message = serde_json::json!({
-                    "id": id, "messageType": "message",
+                    "id": "1765000000001", "messageType": "message",
                     "createdDateTime": "2025-12-06T05:46:40Z",
                     "lastModifiedDateTime": "2025-12-06T05:46:40Z",
                     "from": {"user": {"id": ME, "displayName": "Megan Bowen"}},
                     "body": {"contentType": "html", "content": html},
+                });
+                Reply::json(201, &message.to_string())
+            } else if req.method == "POST"
+                && path == format!("/v1.0/chats/{GROUP}/messages/replyWithQuote")
+            {
+                // As Graph answers: the quote's place in the body, and what
+                // it quotes as an attachment.
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                let quoted = body["messageIds"][0].as_str().unwrap();
+                let html = body["replyMessage"]["body"]["content"].as_str().unwrap();
+                let reference = serde_json::json!({
+                    "messageId": quoted,
+                    "messagePreview": "first <b>&",
+                    "messageSender": {"application": null, "device": null,
+                        "user": {"userIdentityType": "aadUser", "id": ME, "displayName": "Megan Bowen"}},
+                });
+                let message = serde_json::json!({
+                    "id": "1765000000002", "messageType": "message",
+                    "createdDateTime": "2025-12-06T05:46:41Z",
+                    "lastModifiedDateTime": "2025-12-06T05:46:41Z",
+                    "from": {"user": {"id": ME, "displayName": "Megan Bowen"}},
+                    "body": {"contentType": "html",
+                        "content": format!("<attachment id=\"{quoted}\"></attachment>{html}")},
+                    "attachments": [{"id": quoted, "contentType": "messageReference",
+                        "contentUrl": null, "name": null, "thumbnailUrl": null,
+                        "content": reference.to_string()}],
                 });
                 Reply::json(201, &message.to_string())
             } else {
@@ -1684,15 +1847,22 @@ mod tests {
         api.send(Command::OpenChat {
             chat_id: GROUP.into(),
         });
-        for (local_id, text) in [(1, "first <b>&"), (2, "second\nline"), (3, "fail")] {
+        let quote = Some("1765000000001".to_owned());
+        for (local_id, text, quote) in [
+            (1, "first <b>&", None),
+            (2, "second\nline", quote),
+            (3, "fail", None),
+        ] {
             api.send(Command::Send {
                 chat_id: GROUP.into(),
                 text: text.into(),
                 local_id,
+                quote,
             });
         }
         let mut sent = Vec::new();
         let mut shown = Vec::new();
+        let mut quotes = Vec::new();
         next(&mut events, "third result", |e| {
             match e {
                 Event::Sent {
@@ -1700,6 +1870,7 @@ mod tests {
                 } => sent.push((*local_id, error.is_some())),
                 Event::Messages(m) => {
                     shown = m.messages.iter().map(|m| m.row.body_text.clone()).collect();
+                    quotes = m.messages.iter().map(|m| m.quote.clone()).collect();
                 }
                 _ => {}
             }
@@ -1708,6 +1879,18 @@ mod tests {
         .await;
         assert_eq!(sent, [(1, false), (2, false), (3, true)]);
         assert_eq!(shown, ["first <b>&", "second\nline"]);
+        assert_eq!(
+            quotes,
+            [
+                None,
+                Some(Quoted {
+                    message_id: Some("1765000000001".into()),
+                    sender: Some("Megan Bowen".into()),
+                    mine: true,
+                    preview: "first <b>&".into(),
+                })
+            ]
+        );
 
         let posts: Vec<String> = server
             .requests()
@@ -1715,10 +1898,24 @@ mod tests {
             .filter(|r| r.method == "POST")
             .map(|r| {
                 let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
-                body["body"]["content"].as_str().unwrap().to_owned()
+                match body.get("replyMessage") {
+                    Some(reply) => format!(
+                        "{} quoting {}",
+                        reply["body"]["content"].as_str().unwrap(),
+                        body["messageIds"]
+                    ),
+                    None => body["body"]["content"].as_str().unwrap().to_owned(),
+                }
             })
             .collect();
-        assert_eq!(posts, ["first &lt;b&gt;&amp;", "second<br>line", "fail"]);
+        assert_eq!(
+            posts,
+            [
+                "first &lt;b&gt;&amp;",
+                "second<br>line quoting [\"1765000000001\"]",
+                "fail"
+            ]
+        );
         api.shutdown().await;
     }
 }

@@ -282,6 +282,29 @@ fn prepare(html: &str, mention_links: Option<&[i64]>) -> String {
     out
 }
 
+/// The `id`s of the body's `<attachment>` tags, in order. Teams marks where
+/// each file and quote goes with one; a quote's is the quoted message's id.
+pub fn attachment_ids(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let Some(end) = tag_end(rest) else { break };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        let name = tag[1..]
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("attachment")
+            && let Some(id) = attribute(tag, "id")
+        {
+            ids.push(decode(id));
+        }
+    }
+    ids
+}
+
 /// What you can open in a message, in order: its links (bare addresses
 /// too) and inline images.
 pub fn targets(html: &str) -> Vec<Target> {
@@ -830,6 +853,17 @@ mod tests {
             prepare(r#"<a title="x>y">t</a>"#, Some(&[])),
             r#"<a title="x>y">t</a>"#
         );
+    }
+
+    #[test]
+    fn attachment_ids_in_order() {
+        assert_eq!(
+            attachment_ids(
+                r#"<attachment id="1765000000001"></attachment><p>yes &amp; <ATTACHMENT ID='a&amp;b'/></p>"#
+            ),
+            ["1765000000001", "a&b"]
+        );
+        assert!(attachment_ids("<p>no <attach>ments</attach></p>").is_empty());
     }
 
     #[test]

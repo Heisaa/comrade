@@ -838,6 +838,7 @@ impl Ui {
             chat_id: open.id.clone(),
             text: text.to_owned(),
             local_id: self.last_local_id,
+            quote: None,
         });
         self.compose = compose_box(Vec::new());
         open.scroll = 0;
@@ -1160,6 +1161,7 @@ mod tests {
             event_text: None,
             mine,
             mentions_you: Vec::new(),
+            quote: None,
         };
         let image = "https://graph.microsoft.com/v1.0/chats/a/messages/2/hostedContents/x/$value";
         let mut newer = message(
@@ -1174,6 +1176,7 @@ mod tests {
             kind: AttachmentKind::File,
             name: Some("report.pdf".into()),
             url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+            quote: None,
         }];
         let older = message(
             "1",

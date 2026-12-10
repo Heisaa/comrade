@@ -9,7 +9,7 @@ use comrade_core::api::{ChatMessages, Message};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::open::web_url;
-use comrade_core::store::{AttachmentKind, ChatSummary};
+use comrade_core::store::{self, AttachmentKind, ChatSummary};
 use time::{Date, OffsetDateTime, UtcOffset};
 
 /// Messages from the same person this close together share one header.
@@ -144,7 +144,26 @@ pub struct MessageItem {
     pub event: Option<Event>,
     /// The text and images.
     pub blocks: Blocks,
+    /// The message it replies to, quoted above its text.
+    pub quote: Option<Quote>,
+    /// How a reply to it quotes it; `None` for what you can't reply to
+    /// (system events, deleted messages).
+    pub reply: Option<Quote>,
 }
+
+/// A quoted message: what a reply quotes, or what replying would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    /// The quoted message's ID; `None` if Teams didn't say.
+    pub message_id: Option<String>,
+    /// A name, or "You".
+    pub sender: String,
+    /// Its text in short, on one line.
+    pub preview: String,
+}
+
+/// The most characters of a message's text a reply to it shows.
+const QUOTE_PREVIEW: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -245,6 +264,8 @@ fn message_items(
                     time: clock(row.created_at),
                 }),
                 blocks: Arc::default(),
+                quote: None,
+                reply: None,
             });
             previous = Some(m);
             continue;
@@ -255,12 +276,38 @@ fn message_items(
                     && same_sender(&p.row.sender, &row.sender)
                     && row.created_at - p.row.created_at < GROUP_GAP_MS
             });
+        let name = if m.mine {
+            "You".to_owned()
+        } else {
+            row.sender.name().unwrap_or("Unknown").to_owned()
+        };
+        let reply = row.deleted_at.is_none().then(|| {
+            let text = store::one_line(&row.body_text);
+            Quote {
+                message_id: Some(row.id.clone()),
+                sender: name.clone(),
+                preview: if text.is_empty() {
+                    "(no text)".to_owned()
+                } else {
+                    text.chars().take(QUOTE_PREVIEW).collect()
+                },
+            }
+        });
+        let quote = m
+            .quote
+            .as_ref()
+            .filter(|_| row.deleted_at.is_none())
+            .map(|q| Quote {
+                message_id: q.message_id.clone(),
+                sender: match (&q.sender, q.mine) {
+                    (_, true) => "You".to_owned(),
+                    (Some(name), false) => name.clone(),
+                    (None, false) => "Unknown".to_owned(),
+                },
+                preview: q.preview.clone(),
+            });
         let header = (!continues).then(|| Header {
-            name: if m.mine {
-                "You".into()
-            } else {
-                row.sender.name().unwrap_or("Unknown").to_owned()
-            },
+            name,
             time: clock(row.created_at),
             app: matches!(row.sender, Sender::Application { .. }),
         });
@@ -270,6 +317,8 @@ fn message_items(
             header,
             event: None,
             blocks: text(m),
+            quote,
+            reply,
         });
         previous = Some(m);
     }
@@ -462,6 +511,7 @@ mod tests {
             event_text: None,
             mine: false,
             mentions_you: Vec::new(),
+            quote: None,
         }
     }
 
@@ -538,6 +588,43 @@ mod tests {
     }
 
     #[test]
+    fn quotes_and_what_a_reply_would_quote() {
+        let mut original = message("1", robin(), 0, "<p>the plan</p><p>for today</p>");
+        original.row.body_text = "the plan\nfor today".into();
+        let mut reply = message(
+            "2",
+            robin(),
+            1,
+            r#"<attachment id="1"></attachment><p>yes</p>"#,
+        );
+        reply.row.body_text = "yes".into();
+        reply.quote = Some(comrade_core::api::Quoted {
+            message_id: Some("1".into()),
+            sender: Some("Megan Bowen".into()),
+            mine: true,
+            preview: "the plan".into(),
+        });
+        let mut deleted = message("3", robin(), 2, "");
+        deleted.row.deleted_at = Some(3);
+        let mut event = message("4", Sender::System, 3, "");
+        event.event_text = Some("Robin added Megan".into());
+        let items = items(&[original, reply, deleted, event]);
+        let quote = |message_id: &str, sender: &str, preview: &str| Quote {
+            message_id: Some(message_id.into()),
+            sender: sender.into(),
+            preview: preview.into(),
+        };
+        assert_eq!(items[0].quote, None);
+        assert_eq!(
+            items[0].reply,
+            Some(quote("1", "Robin Kline", "the plan for today"))
+        );
+        assert_eq!(items[1].quote, Some(quote("1", "You", "the plan")));
+        assert_eq!(text(&items[1]), ["yes"]);
+        assert_eq!((&items[2].reply, &items[3].reply), (&None, &None));
+    }
+
+    #[test]
     fn styles_links_mentions_and_markers() {
         let now = comrade_core::timestamp::now_ms();
         let mut m = message(
@@ -551,6 +638,7 @@ mod tests {
             kind: AttachmentKind::File,
             name: Some("report.pdf".into()),
             url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+            quote: None,
         }];
         let item = &items(&[m])[0];
         let pieces = pieces(item);

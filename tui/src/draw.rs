@@ -3,7 +3,7 @@
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
 
-use comrade_core::api::{Message, SearchResult, SyncStatus};
+use comrade_core::api::{Message, Quoted, SearchResult, SyncStatus};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
 use comrade_core::open::web_url;
@@ -738,6 +738,11 @@ pub fn render_messages(
             lines.push(Line::from(header));
         }
 
+        if row.deleted_at.is_none()
+            && let Some(quote) = &m.quote
+        {
+            lines.push(quote_line(quote, body_width));
+        }
         let start = lines.len();
         if row.deleted_at.is_some() {
             lines.push(Line::from(vec![
@@ -802,6 +807,30 @@ pub fn render_messages(
         prev = Some(m);
     }
     (lines, starts, links)
+}
+
+/// What a reply quotes, on one line above it: "│ Robin Kline  the plan…".
+fn quote_line(quote: &Quoted, width: usize) -> Line<'static> {
+    const BAR: &str = "│ ";
+    let name = match (&quote.sender, quote.mine) {
+        (_, true) => "You",
+        (Some(name), false) => name.as_str(),
+        (None, false) => "Unknown",
+    };
+    let name = fit(name, width.saturating_sub(BAR.width()));
+    let mut spans = vec![
+        Span::raw(" ".repeat(INDENT)),
+        Span::styled(BAR, Style::new().dim()),
+        Span::styled(name.clone(), Style::new().dim().bold()),
+    ];
+    let room = width.saturating_sub(BAR.width() + name.width() + 2);
+    if room > 1 && !quote.preview.is_empty() {
+        spans.push(Span::styled(
+            format!("  {}", fit(&quote.preview, room)),
+            Style::new().dim(),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// A bar in the gutter, beside a highlighted message's lines.
@@ -1263,6 +1292,7 @@ mod tests {
             event_text: Some("Robin added Megan".into()),
             mine: false,
             mentions_you: Vec::new(),
+            quote: None,
         }
     }
 
@@ -1412,6 +1442,7 @@ mod tests {
             kind: AttachmentKind::File,
             name: Some("report.pdf".into()),
             url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+            quote: None,
         }];
         ui.open = Some(open);
         ui.focus = Focus::Messages;
@@ -1746,6 +1777,30 @@ mod tests {
         assert_eq!(lines[1], "12:00▎ Robin Kline");
         assert_eq!(lines[2], "     ▎ first");
         assert_eq!(lines[3], "       second");
+    }
+
+    #[test]
+    fn replies_show_what_they_quote() {
+        let mut m = message(
+            "2",
+            robin(),
+            0,
+            r#"<attachment id="1"></attachment><p>yes</p>"#,
+        );
+        m.quote = Some(Quoted {
+            message_id: Some("1".into()),
+            sender: Some("Megan Bowen".into()),
+            mine: false,
+            preview: "Shall we move the release to Thursday afternoon?".into(),
+        });
+        let lines = text(&render_messages(&[m.clone()], 40, None).0);
+        assert_eq!(
+            lines[2..],
+            ["       │ Megan Bowen  Shall we move the…", "       yes"]
+        );
+        m.quote.as_mut().unwrap().mine = true;
+        let lines = text(&render_messages(&[m], 40, None).0);
+        assert!(lines[2].starts_with("       │ You  Shall"), "{lines:?}");
     }
 
     #[test]

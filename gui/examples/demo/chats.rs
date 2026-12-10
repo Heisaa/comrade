@@ -8,7 +8,7 @@ use std::path::Path;
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::store::{
-    self, AttachmentKind, AttachmentRow, ChatRow, MemberRow, MentionRow, MessageRow,
+    self, AttachmentKind, AttachmentRow, ChatRow, MemberRow, MentionRow, MessageRow, Quote,
 };
 
 /// Your user ID in the demo.
@@ -115,6 +115,12 @@ pub fn fill(path: &Path) -> comrade_core::Result<String> {
             messages.push(message(&id, n, at, from, kind, &mut random));
             at -= 30_000 + i64::from(random.below(40 * 60_000));
         }
+        // Some replies quote a message a little before them; the newest
+        // one too, to see at once.
+        for n in (0..messages.len().saturating_sub(4)).filter(|n| n % 9 == 0) {
+            let (newer, older) = messages.split_at_mut(n + 4);
+            quote(&mut newer[n], &older[0]);
+        }
         store::upsert_messages(&mut conn, &messages)?;
         // Every seventh chat has a few unread messages; the rest are read.
         let unread = if chat % 7 == 3 {
@@ -198,6 +204,7 @@ fn message(
                 url: Some(format!(
                     "https://contoso.sharepoint.com/sites/release/Shared%20Documents/checklist-{n}.xlsx"
                 )),
+                quote: None,
             });
             "<p>The checklist is attached.</p>".to_owned()
         }
@@ -236,6 +243,28 @@ fn message(
         event_detail: None,
         mentions,
     }
+}
+
+/// Make `reply` quote `original`, as Graph keeps a reply.
+fn quote(reply: &mut MessageRow, original: &MessageRow) {
+    reply.body_html = format!(
+        r#"<attachment id="{}"></attachment>{}"#,
+        original.id, reply.body_html
+    );
+    reply.attachments.push(AttachmentRow {
+        kind: AttachmentKind::Quote,
+        name: None,
+        url: None,
+        quote: Some(Quote {
+            message_id: Some(original.id.clone()),
+            sender_id: original.sender.id().map(str::to_owned),
+            sender: original.sender.name().map(str::to_owned),
+            preview: store::one_line(&original.body_text)
+                .chars()
+                .take(120)
+                .collect(),
+        }),
+    });
 }
 
 /// A small fixed-seed generator, so the demo is the same every run.

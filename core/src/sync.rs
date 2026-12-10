@@ -171,11 +171,18 @@ pub async fn fetch_older(graph: &Graph, store: &Store, chat_id: &str) -> Result<
     Ok(at_start)
 }
 
-/// Send a plain-text message, and store it so it shows at once (the
-/// notification for it arrives a few seconds later).
-pub async fn send_message(graph: &Graph, store: &Store, chat_id: &str, text: &str) -> Result<()> {
+/// Send a plain-text message, quoting the message `quote` names if there
+/// is one, and store it so it shows at once (the notification for it
+/// arrives a few seconds later).
+pub async fn send_message(
+    graph: &Graph,
+    store: &Store,
+    chat_id: &str,
+    text: &str,
+    quote: Option<&str>,
+) -> Result<()> {
     let sent = graph
-        .send_message(chat_id, &crate::html::text_to_html(text))
+        .send_message(chat_id, &crate::html::text_to_html(text), quote)
         .await?;
     let row = MessageRow::from_graph(chat_id, &sent)?;
     store.call(move |c| store::upsert_messages(c, &[row])).await

@@ -148,6 +148,10 @@ impl Urls {
         format!("{}{}", self.base, messages_path(chat_id))
     }
 
+    pub fn reply_with_quote(&self, chat_id: &str) -> String {
+        format!("{}{}/replyWithQuote", self.base, messages_path(chat_id))
+    }
+
     pub fn mark_read(&self, chat_id: &str) -> String {
         format!(
             "{}/chats/{}/markChatReadForUser",

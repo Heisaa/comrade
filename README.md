@@ -107,13 +107,14 @@ The refresh token is kept in the Secret Service keyring, or in
 The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
-copying text, the compose box, marking chats read and unread, key bindings,
-desktop notifications and the status line work; search and the list of links
-and images don't yet.
+copying text, the compose box, replying to a message with a quote, marking
+chats read and unread, key bindings, desktop notifications and the status line
+work; search and the list of links and images don't yet.
 
 | Key | Does |
 | --- | --- |
 | Enter / Shift+Enter | send / new line |
+| Esc | stop replying |
 | Alt+↓ / Alt+↑, Ctrl+PgDn / Ctrl+PgUp | next / previous chat |
 | Ctrl+U | mark the open chat unread (or read again) |
 | Ctrl+R, F5 | refresh |
@@ -123,6 +124,12 @@ and images don't yet.
 Right-click a chat in the list to mark it read or unread. A chat you mark
 unread while it's open stays unread as you look at it, until you open it again
 or write in it. The keys can be changed in `[keys.gui]`; see [Keys](#keys).
+
+To reply to a message, point at it and click Reply (or right-click it): it's
+quoted above the compose box until you send, and × or Esc drops it. A reply
+shows what it quotes above its text, as in Teams; click the quote to go to the
+message, if it's loaded. The terminal shows quotes too, on a line above the
+reply, but can't reply with one yet.
 
 Select message text with the mouse (drag, or double-click a word,
 triple-click a paragraph), across messages too, and copy it with Ctrl+C;

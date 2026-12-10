@@ -26,7 +26,7 @@ use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use crate::backend::{self, Source, Update};
 use crate::images::{self, Images, Look};
 use crate::keys::{Action, Keymap};
-use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Rgb, clock, colors};
+use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Quote, Rgb, clock, colors};
 use crate::text::MessageText;
 
 /// How tall a message counts as until it has been on screen, for the
@@ -42,6 +42,10 @@ const HEADER_HEIGHT: f32 = 56.0;
 const COLUMN_WIDTH: f32 = 820.0;
 /// The column's padding on each side.
 const COLUMN_PADDING: f32 = 28.0;
+/// The hover group of a message's text, for its Reply button.
+const MESSAGE_GROUP: &str = "message";
+/// How long a message a quote led to stays lit up.
+const FLASH: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// The desktop's fonts, by name: GPUI resolves families by name only.
 #[derive(Debug, Clone)]
@@ -115,6 +119,8 @@ struct Pending {
     local_id: u64,
     chat_id: String,
     text: String,
+    /// The message it replies to.
+    quote: Option<Quote>,
 }
 
 pub struct Comrade {
@@ -138,6 +144,11 @@ pub struct Comrade {
     images: Entity<Images>,
     /// Unsent text in chats other than the open one.
     drafts: HashMap<String, String>,
+    /// The message you're replying to in each chat, quoted above the
+    /// compose box.
+    replies: HashMap<String, Quote>,
+    /// The message a click on a quote scrolled to, lit up for a moment.
+    flash: Option<String>,
     pending: Vec<Pending>,
     last_local_id: u64,
     push: Option<PushStatus>,
@@ -212,6 +223,8 @@ impl Comrade {
             compose,
             images,
             drafts: HashMap::new(),
+            replies: HashMap::new(),
+            flash: None,
             pending: Vec::new(),
             last_local_id: 0,
             push: None,
@@ -300,6 +313,9 @@ impl Comrade {
                 let pending = self.pending.remove(at);
                 if let Some(error) = error {
                     self.restore_unsent(&chat_id, &pending.text, window, cx);
+                    if let Some(quote) = pending.quote {
+                        self.replies.entry(chat_id.clone()).or_insert(quote);
+                    }
                     self.error = Some(format!(
                         "Couldn't send: {error}. The message is back in its compose box."
                     ));
@@ -521,15 +537,18 @@ impl Comrade {
         }
         self.last_local_id += 1;
         let chat_id = open.id.clone();
-        self.pending.push(Pending {
-            local_id: self.last_local_id,
+        let quote = self.replies.remove(&chat_id);
+        self.command(Command::Send {
             chat_id: chat_id.clone(),
             text: text.to_owned(),
+            local_id: self.last_local_id,
+            quote: quote.as_ref().and_then(|q| q.message_id.clone()),
         });
-        self.command(Command::Send {
+        self.pending.push(Pending {
+            local_id: self.last_local_id,
             chat_id,
             text: text.to_owned(),
-            local_id: self.last_local_id,
+            quote,
         });
         self.error = None;
         self.compose
@@ -564,6 +583,50 @@ impl Comrade {
             let since = self.drafts.remove(chat_id).unwrap_or_default();
             self.drafts.insert(chat_id.to_owned(), join(text, &since));
         }
+    }
+
+    /// Reply to a message in the open chat: it's quoted above the compose
+    /// box until you send or cancel.
+    fn start_reply(&mut self, quote: Quote, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        self.replies.insert(open.id.clone(), quote);
+        self.compose
+            .update(cx, |compose, cx| compose.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Stop replying in the open chat; whether you were.
+    fn cancel_reply(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(open) = &self.open else { return false };
+        let was = self.replies.remove(&open.id).is_some();
+        cx.notify();
+        was
+    }
+
+    /// Scroll to a quoted message and light it up for a moment, if it's
+    /// loaded.
+    fn show_quoted(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        let Some(ix) = open.messages.iter().position(|m| m.id == message_id) else {
+            self.error = Some("The quoted message isn't loaded: scroll up to find it.".into());
+            cx.notify();
+            return;
+        };
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_item(ix, cx));
+        let id = message_id.to_owned();
+        self.flash = Some(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.flash.as_ref() == Some(&id) {
+                    this.flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_link(&mut self, url: String, label: String) {
@@ -681,6 +744,12 @@ impl Render for Comrade {
             .line_height(px(20.0))
             // After the compose box, which keeps the keys it uses.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // Escape stops a reply, wherever the focus is.
+                let key = &event.keystroke;
+                if key.key == "escape" && !key.modifiers.modified() && this.cancel_reply(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(action) = this.keys.action(&event.keystroke) {
                     cx.stop_propagation();
                     this.act(action, window, cx);
@@ -897,6 +966,7 @@ impl Comrade {
             let fonts = self.fonts.clone();
             let view = cx.weak_entity();
             let images = self.images.clone();
+            let flash = self.flash.clone();
             MessageScroller::new("messages", self.scroller.clone(), move |ix, window, cx| {
                 match items.get(ix) {
                     Some(item) => {
@@ -906,6 +976,7 @@ impl Comrade {
                             fonts: &fonts,
                             view: &view,
                             images: &images,
+                            flash: flash.as_deref() == Some(item.id.as_str()),
                         };
                         message(item, &row, window, cx)
                     }
@@ -947,14 +1018,75 @@ impl Comrade {
                     .into_any_element()
             })
             .collect();
+        let replying = self.replies.get(&open.id).map(|quote| {
+            let to = if quote.sender == "You" {
+                "Replying to yourself".to_owned()
+            } else {
+                format!("Replying to {}", quote.sender)
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .pt(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(10.0))
+                        .border_l_2()
+                        .border_color(color(colors::ACCENT))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(color(colors::DIM))
+                                .child(to),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(color(colors::DIM))
+                                .child(quote.preview.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cancel-reply")
+                        .flex_none()
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_size(px(16.0))
+                        .text_color(color(colors::DIM))
+                        .hover(|style| style.text_color(color(colors::TEXT)))
+                        .child("×")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.cancel_reply(cx);
+                            this.compose
+                                .update(cx, |compose, cx| compose.focus(window, cx));
+                        })),
+                )
+        });
         let compose = column().flex_none().pt(px(8.0)).pb(px(20.0)).child(
-            Textarea::new(&self.compose)
-                .bordered(false)
+            div()
+                .flex()
+                .flex_col()
                 .bg(color(colors::SURFACE))
                 .rounded(px(10.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .text_size(px(14.0)),
+                .children(replying)
+                .child(
+                    Textarea::new(&self.compose)
+                        .bordered(false)
+                        .bg(color(colors::SURFACE))
+                        .rounded(px(10.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .text_size(px(14.0)),
+                ),
         );
 
         pane.child(header)
@@ -1207,6 +1339,8 @@ struct Row<'a> {
     fonts: &'a Fonts,
     view: &'a gpui::WeakEntity<Comrade>,
     images: &'a Entity<Images>,
+    /// Lit up: a quote led here.
+    flash: bool,
 }
 
 /// One message: a day separator, the header line, then its paragraphs.
@@ -1230,7 +1364,7 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
                 .child(small(day).font_weight(FontWeight::MEDIUM)),
         );
     }
-    let mut body = div()
+    let body = div()
         .w_full()
         // A gap above each sender's run of messages.
         .pt(px(if item.header.is_some() {
@@ -1243,20 +1377,29 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
         .flex()
         .flex_col();
     if let Some(event) = &item.event {
-        body = body.child(
-            div()
-                .flex()
-                .items_baseline()
-                .gap(px(8.0))
-                .text_size(px(13.0))
-                .text_color(color(colors::DIM))
-                .child(small(&event.time))
-                .child(div().child(event.text.clone())),
-        );
-        return element.child(body).into_any_element();
+        let line = div()
+            .flex()
+            .items_baseline()
+            .gap(px(8.0))
+            .text_size(px(13.0))
+            .text_color(color(colors::DIM))
+            .child(small(&event.time))
+            .child(div().child(event.text.clone()));
+        return element.child(body.child(line)).into_any_element();
     }
+    // Reaching a little into the column's padding, for the light behind
+    // it when a quote leads here.
+    let mut content = div()
+        .relative()
+        .group(MESSAGE_GROUP)
+        .mx(px(-8.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex()
+        .flex_col()
+        .when(row.flash, |content| content.bg(color(colors::SELECTED)));
     if let Some(header) = &item.header {
-        body = body.child(
+        content = content.child(
             div()
                 .flex()
                 .items_baseline()
@@ -1270,13 +1413,103 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
                 .child(small(&header.time)),
         );
     }
+    if let Some(quote) = &item.quote {
+        content = content.child(quote_block(quote, row));
+    }
     for (b, block) in item.blocks.iter().enumerate() {
-        body = body.child(match block {
+        content = content.child(match block {
             Block::Text(pieces) => paragraph(row, b, pieces),
             Block::Image(image) => picture(row, b, image, window, cx),
         });
     }
-    element.child(body).into_any_element()
+    let Some(reply) = &item.reply else {
+        return element.child(body.child(content)).into_any_element();
+    };
+    // Reply: a button that shows while the pointer is over the message,
+    // and in its right-click menu.
+    let start_reply = {
+        let (view, reply) = (row.view.clone(), reply.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |view, cx| view.start_reply(reply.clone(), window, cx));
+        }
+    };
+    let button = div()
+        .id(ElementId::NamedInteger("reply".into(), row.ix as u64))
+        .absolute()
+        .top(px(-2.0))
+        .right(px(6.0))
+        .invisible()
+        .group_hover(MESSAGE_GROUP, |style| style.visible())
+        .px(px(8.0))
+        .py(px(1.0))
+        .rounded(px(6.0))
+        .bg(color(colors::SURFACE))
+        .border_1()
+        .border_color(color(colors::BORDER))
+        .text_size(px(12.0))
+        .text_color(color(colors::DIM))
+        .cursor_pointer()
+        .hover(|style| style.text_color(color(colors::TEXT)))
+        .child("Reply")
+        .on_click({
+            let start_reply = start_reply.clone();
+            move |_, window, cx| start_reply(window, cx)
+        });
+    let content = content.child(button).context_menu(move |menu, _, _| {
+        let start_reply = start_reply.clone();
+        menu.item(
+            PopupMenuItem::new("Reply").on_click(move |_, window, cx| start_reply(window, cx)),
+        )
+    });
+    element.child(body.child(content)).into_any_element()
+}
+
+/// What a reply quotes, above its text: who and the start of what they
+/// wrote. Clicking it goes to that message.
+fn quote_block(quote: &Quote, row: &Row) -> AnyElement {
+    let block = div()
+        .id(ElementId::NamedInteger("quote".into(), row.ix as u64))
+        .mt(px(4.0))
+        .mb(px(4.0))
+        // As wide as it needs, up to the column.
+        .self_start()
+        .max_w_full()
+        .pl(px(10.0))
+        .pr(px(12.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(color(colors::SURFACE))
+        .border_l_2()
+        .border_color(color(colors::ACCENT).opacity(0.6))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(colors::DIM))
+                .child(quote.sender.clone()),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.0))
+                .text_color(color(colors::DIM))
+                .child(quote.preview.clone()),
+        );
+    match quote.message_id.clone() {
+        Some(id) => {
+            let view = row.view.clone();
+            block
+                .cursor_pointer()
+                .hover(|style| style.bg(color(colors::SELECTED)))
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |view, cx| view.show_quoted(&id, cx));
+                })
+                .into_any_element()
+        }
+        None => block.into_any_element(),
+    }
 }
 
 /// An image in a message, at the size Teams showed it (or its own, scaled
