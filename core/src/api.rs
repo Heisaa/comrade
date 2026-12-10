@@ -2114,12 +2114,16 @@ mod tests {
             mine(e).is_some_and(|m| m.contains(&"🎉".to_owned()))
         })
         .await;
-        let mut error = None;
+        // The messages change back first, then the error comes.
+        let (mut error, mut shown) = (None, None);
         next(&mut events, "🎉 gone", |e| {
             if let Event::Error(text) = e {
                 error = Some(text.clone());
             }
-            error.is_some() && mine(e) == Some(vec!["❤️".into(), "👍".into()])
+            if let Some(now) = mine(e) {
+                shown = Some(now);
+            }
+            error.is_some() && shown == Some(vec!["❤️".into(), "👍".into()])
         })
         .await;
         assert!(error.unwrap().starts_with("Couldn't react"));
