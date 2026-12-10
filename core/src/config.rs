@@ -55,6 +55,9 @@ pub struct KeyBindings {
     /// `[keys.links]`
     #[serde(default)]
     pub links: BTreeMap<String, KeyList>,
+    /// `[keys.gui]`: the desktop window's, which the terminal doesn't read.
+    #[serde(default)]
+    pub gui: BTreeMap<String, KeyList>,
 }
 
 /// One key (`"q"`) or several (`["q", "ctrl+c"]`).
@@ -486,7 +489,7 @@ mod tests {
     fn key_bindings() {
         let ids = format!("client_id = \"{CLIENT}\"\ntenant_id = \"{TENANT}\"\n");
         let c = file(&format!(
-            "{ids}[keys]\nquit = \"x\"\nup = [\"w\", \"up\"]\n\n[keys.compose]\nsend = [\"ctrl+enter\"]\n\n[keys.search]\nclose = []\n"
+            "{ids}[keys]\nquit = \"x\"\nup = [\"w\", \"up\"]\n\n[keys.compose]\nsend = [\"ctrl+enter\"]\n\n[keys.search]\nclose = []\n\n[keys.gui]\nquit = \"ctrl+w\"\n"
         ))
         .unwrap()
         .unwrap();
@@ -496,6 +499,7 @@ mod tests {
         assert_eq!(c.keys.main.len(), 2);
         assert_eq!(c.keys.compose["send"], list(&["ctrl+enter"]));
         assert_eq!(c.keys.search["close"], list(&[]));
+        assert_eq!(c.keys.gui["quit"], list(&["ctrl+w"]));
         assert!(file(&format!("{ids}[keys]\nquit = 5\n")).is_err());
     }
 }

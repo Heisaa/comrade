@@ -19,6 +19,7 @@ use comrade_core::store::{self, Store};
 use comrade_core::{Error, Result};
 use tokio::sync::mpsc;
 
+use crate::keys::Keymap;
 use crate::model::{self, ChatItem, MessageCache, Messages};
 
 /// Where the chats come from.
@@ -54,6 +55,8 @@ pub enum Update {
     },
     /// Couldn't start; the window shows why.
     Failed(String),
+    /// The window's keys, from the config file.
+    Keys(Keymap),
     /// The core runs.
     Ready {
         api: Api,
@@ -147,6 +150,9 @@ async fn account(tx: &mpsc::UnboundedSender<Update>) -> Result<Started> {
             paths.config_file().display()
         )));
     };
+    // First, so a mistake in them stops it here.
+    let keys = Keymap::new(&config.keys.gui).map_err(Error::Config)?;
+    let _ = tx.send(Update::Keys(keys));
     let lock = InstanceLock::acquire(&paths.lock_file())?;
     let http = comrade_core::http_client()?;
     let secrets =

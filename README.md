@@ -107,9 +107,22 @@ The refresh token is kept in the Secret Service keyring, or in
 The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
 It's M5, in progress: the chat list, the messages (older ones load as you
 scroll up), clickable links and files, images in messages, selecting and
-copying text, the compose box, marking chats read, desktop notifications and
-the status line work; search, mark unread, the list of links and images, and
-key bindings don't yet.
+copying text, the compose box, marking chats read and unread, key bindings,
+desktop notifications and the status line work; search and the list of links
+and images don't yet.
+
+| Key | Does |
+| --- | --- |
+| Enter / Shift+Enter | send / new line |
+| Alt+↓ / Alt+↑, Ctrl+PgDn / Ctrl+PgUp | next / previous chat |
+| Ctrl+U | mark the open chat unread (or read again) |
+| Ctrl+R, F5 | refresh |
+| Ctrl+C | copy the selected text |
+| Ctrl+Q | quit |
+
+Right-click a chat in the list to mark it read or unread. A chat you mark
+unread while it's open stays unread as you look at it, until you open it again
+or write in it. The keys can be changed in `[keys.gui]`; see [Keys](#keys).
 
 Select message text with the mouse (drag, or double-click a word,
 triple-click a paragraph), across messages too, and copy it with Ctrl+C;
@@ -216,6 +229,13 @@ up = ["up", "k", "ctrl+p"]
 down = ["down", "j", "ctrl+n"]
 open = ["enter", "o"]
 close = ["esc", "q"]
+
+[keys.gui]              # the desktop window; the terminal doesn't read it
+quit = ["ctrl+q"]
+refresh = ["ctrl+r", "f5"]
+next_chat = ["alt+down", "ctrl+pagedown"]
+previous_chat = ["alt+up", "ctrl+pageup"]
+mark_unread = ["ctrl+u"]             # the open chat; read again if it's unread
 ```
 
 Keys are written like `"q"`, `"G"` (Shift is the capital), `"/"`, `"ctrl+r"`,
@@ -226,6 +246,12 @@ Ctrl or Alt; plain letters can't be bound in `[keys.compose]` or
 Ctrl+Enter and Shift+Enter as plain Enter; kitty, foot, WezTerm and Ghostty
 tell them apart. comrade refuses to start with a key it doesn't know, an
 action that doesn't exist, or a key bound to two actions, and says which.
+
+In the desktop window the keys in `[keys.gui]` work wherever the focus is,
+so they can't be plain letters; the compose box keeps the keys it uses itself
+(the arrows, Enter, Tab, PageUp and PageDown, Home and End, Ctrl+A, Ctrl+C and
+the like) while you write in it. Enter sends and Shift+Enter starts a new line
+there, as in other chat apps; they aren't in the table.
 
 ## Live updates
 

@@ -13,16 +13,19 @@ use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontStyle,
-    FontWeight, Hsla, KeyBinding, ListAlignment, MouseButton, ObjectFit, SharedString,
-    StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun,
-    UnderlineStyle, Window, actions, div, font, img, prelude::*, px, uniform_list,
+    FontWeight, Hsla, KeyDownEvent, ListAlignment, MouseButton, ObjectFit, ScrollStrategy,
+    SharedString, StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task,
+    TextRun, UnderlineStyle, UniformListScrollHandle, Window, div, font, img, prelude::*, px,
+    uniform_list,
 };
 use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 
 use crate::backend::{self, Source, Update};
 use crate::images::{self, Images, Look};
+use crate::keys::{Action, Keymap};
 use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Rgb, clock, colors};
 use crate::text::MessageText;
 
@@ -39,17 +42,6 @@ const HEADER_HEIGHT: f32 = 56.0;
 const COLUMN_WIDTH: f32 = 820.0;
 /// The column's padding on each side.
 const COLUMN_PADDING: f32 = 28.0;
-
-actions!(comrade, [Refresh, Quit]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.bind_keys([
-        KeyBinding::new("ctrl-r", Refresh, None),
-        KeyBinding::new("f5", Refresh, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-    ]);
-}
 
 /// The desktop's fonts, by name: GPUI resolves families by name only.
 #[derive(Debug, Clone)]
@@ -99,6 +91,9 @@ struct OpenChat {
     older_requested: bool,
     /// Asked the core to mark the chat read since it was last unread.
     mark_read_sent: bool,
+    /// You marked it unread: it stays so while you look at it, until you
+    /// open it again or write in it.
+    held_unread: bool,
 }
 
 impl OpenChat {
@@ -110,6 +105,7 @@ impl OpenChat {
             loading_older: false,
             older_requested: false,
             mark_read_sent: false,
+            held_unread: false,
         }
     }
 }
@@ -134,6 +130,9 @@ pub struct Comrade {
     /// has focus.
     focus: FocusHandle,
     scroller: Entity<MessageScrollerState>,
+    /// The chat list's, to keep the open chat in view.
+    chat_list: UniformListScrollHandle,
+    keys: Keymap,
     compose: Entity<TextareaState>,
     /// The images in messages, decoded.
     images: Entity<Images>,
@@ -208,6 +207,8 @@ impl Comrade {
             open: None,
             focus,
             scroller,
+            chat_list: UniformListScrollHandle::new(),
+            keys: Keymap::default(),
             compose,
             images,
             drafts: HashMap::new(),
@@ -255,6 +256,7 @@ impl Comrade {
         match update {
             Update::Starting(text) => self.phase = Phase::Starting(text),
             Update::SignIn { text, url } => self.phase = Phase::SignIn { text, url },
+            Update::Keys(keys) => self.keys = keys,
             Update::Failed(text) => {
                 self.phase = Phase::Failed(text);
                 self.api = None;
@@ -401,6 +403,8 @@ impl Comrade {
             // Shift+Enter is a new line.
             InputEvent::PressEnter { shift: false, .. } => self.send(window, cx),
             InputEvent::Focus => self.mark_read_if_looking(cx),
+            // Writing in a chat you marked unread reads it.
+            InputEvent::Change => self.stop_holding_unread(cx),
             _ => {}
         }
     }
@@ -438,12 +442,74 @@ impl Comrade {
             TextSelection::clear(window, cx);
             self.scroller
                 .update(cx, |scroller, cx| scroller.reset(0, cx));
-            self.command(Command::OpenChat { chat_id: id });
+            self.command(Command::OpenChat {
+                chat_id: id.clone(),
+            });
+        }
+        if let Some(ix) = self.chats.iter().position(|c| c.id == id) {
+            self.chat_list.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
         self.compose
             .update(cx, |compose, cx| compose.focus(window, cx));
-        self.mark_read_if_looking(cx);
+        self.stop_holding_unread(cx);
         cx.notify();
+    }
+
+    /// Open the chat `by` rows down the list from the open one (up, if
+    /// negative); the first, if none is open.
+    fn step_chat(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Running) || self.chats.is_empty() {
+            return;
+        }
+        let at = self
+            .open
+            .as_ref()
+            .and_then(|o| self.chats.iter().position(|c| c.id == o.id));
+        let ix = match at {
+            Some(at) => at.saturating_add_signed(by).min(self.chats.len() - 1),
+            None => 0,
+        };
+        self.open_chat(self.chats[ix].id.clone(), window, cx);
+    }
+
+    /// Mark a chat unread, or read if it is, as Teams' "Mark as unread" and
+    /// "Mark as read" do. The open chat stays unread while you look at it.
+    fn toggle_read(&mut self, id: String, cx: &mut Context<Self>) {
+        let unread = self.chat(&id).is_some_and(|c| c.unread);
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
+            open.held_unread = !unread;
+        }
+        self.command(if unread {
+            Command::MarkRead { chat_id: id }
+        } else {
+            Command::MarkUnread { chat_id: id }
+        });
+        cx.notify();
+    }
+
+    /// You came back to the chat you marked unread: it's read again.
+    fn stop_holding_unread(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &mut self.open {
+            open.held_unread = false;
+        }
+        self.mark_read_if_looking(cx);
+    }
+
+    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Action::Quit => cx.quit(),
+            Action::Refresh => {
+                self.images.update(cx, |images, _| images.retry());
+                self.command(Command::Refresh);
+            }
+            Action::NextChat => self.step_chat(1, window, cx),
+            Action::PreviousChat => self.step_chat(-1, window, cx),
+            Action::MarkUnread => {
+                if let Some(open) = &self.open {
+                    self.toggle_read(open.id.clone(), cx);
+                }
+            }
+        }
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -530,7 +596,12 @@ impl Comrade {
         let unread = self.chat(&id).is_some_and(|c| c.unread);
         let at_bottom = !self.scroller.read(cx).is_scrolled_up();
         let Some(open) = &mut self.open else { return };
-        if unread && at_bottom && !open.mark_read_sent && !open.messages.is_empty() {
+        if unread
+            && at_bottom
+            && !open.mark_read_sent
+            && !open.held_unread
+            && !open.messages.is_empty()
+        {
             open.mark_read_sent = true;
             if let Some(api) = &self.api {
                 api.send(Command::MarkRead { chat_id: id });
@@ -608,9 +679,12 @@ impl Render for Comrade {
             .font_family(self.fonts.sans.clone())
             .text_size(px(14.0))
             .line_height(px(20.0))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
-                this.images.update(cx, |images, _| images.retry());
-                this.command(Command::Refresh);
+            // After the compose box, which keeps the keys it uses.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if let Some(action) = this.keys.action(&event.keystroke) {
+                    cx.stop_propagation();
+                    this.act(action, window, cx);
+                }
             }))
             // What you select in the messages is there for a middle click
             // elsewhere, as Linux apps do; Ctrl+C copies it.
@@ -676,6 +750,7 @@ impl Comrade {
                             range.map(|ix| this.chat_row(ix, cx)).collect::<Vec<_>>()
                         }),
                     )
+                    .track_scroll(&self.chat_list)
                     .size_full(),
                 )
             });
@@ -766,6 +841,26 @@ impl Comrade {
                     .child(title)
                     .child(preview),
             )
+            .context_menu({
+                let view = cx.weak_entity();
+                let id = chat.id.clone();
+                move |menu, _, cx| {
+                    let unread = view
+                        .upgrade()
+                        .is_some_and(|view| view.read(cx).chat(&id).is_some_and(|c| c.unread));
+                    let (view, id) = (view.clone(), id.clone());
+                    menu.item(
+                        PopupMenuItem::new(if unread {
+                            "Mark as read"
+                        } else {
+                            "Mark as unread"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |view, cx| view.toggle_read(id.clone(), cx));
+                        }),
+                    )
+                }
+            })
             .into_any_element()
     }
 

@@ -4,6 +4,7 @@
 
 mod backend;
 mod images;
+mod keys;
 mod model;
 mod text;
 mod window;
@@ -43,7 +44,6 @@ pub fn run(source: Source) -> ExitCode {
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
             theme(&fonts, cx);
-            window::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             let opened = cx.open_window(
                 WindowOptions {
@@ -95,6 +95,12 @@ fn theme(fonts: &Fonts, cx: &mut App) {
         theme.colors.scrollbar = color(colors::BACKGROUND).opacity(0.0);
         theme.colors.scrollbar_thumb = color(colors::TEXT).opacity(0.12);
         theme.colors.scrollbar_thumb_hover = color(colors::TEXT).opacity(0.22);
+        // The chat list's menu.
+        theme.colors.popover = color(colors::SURFACE);
+        theme.colors.popover_foreground = color(colors::TEXT);
+        // Its item under the pointer: a little lighter than the menu.
+        theme.colors.accent = color(colors::TEXT).opacity(0.08);
+        theme.colors.accent_foreground = color(colors::TEXT);
         // The jump-to-newest button.
         theme.colors.secondary = color(colors::SURFACE);
         theme.colors.secondary_hover = color(colors::SELECTED);
