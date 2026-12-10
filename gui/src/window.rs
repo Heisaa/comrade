@@ -1028,15 +1028,14 @@ impl Comrade {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .px(px(14.0))
+                // In line with the text in the box.
+                .pl(px(24.0))
+                .pr(px(14.0))
                 .pt(px(10.0))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .pl(px(10.0))
-                        .border_l_2()
-                        .border_color(color(colors::ACCENT))
                         .flex()
                         .flex_col()
                         .child(
@@ -1474,13 +1473,10 @@ fn quote_block(quote: &Quote, row: &Row) -> AnyElement {
         // As wide as it needs, up to the column.
         .self_start()
         .max_w_full()
-        .pl(px(10.0))
-        .pr(px(12.0))
+        .px(px(12.0))
         .py(px(5.0))
         .rounded(px(6.0))
         .bg(color(colors::SURFACE))
-        .border_l_2()
-        .border_color(color(colors::ACCENT).opacity(0.6))
         .flex()
         .flex_col()
         .child(
