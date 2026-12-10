@@ -8,6 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,10 @@ pub enum Command {
     /// Open a link in the browser, or download an image from a message and
     /// open it in the image viewer. Answered with [`Event::Opened`].
     Open { url: String },
+    /// Download an image from a message to show it there, if it isn't
+    /// already: Teams' own, and GIFs from Giphy. Answered with
+    /// [`Event::ImageFetched`].
+    FetchImage { url: String },
     /// Send a plain-text message. `local_id` comes back in
     /// [`Event::Sent`]. Messages are sent one at a time, in order.
     Send {
@@ -85,6 +90,11 @@ pub enum Event {
         url: String,
         error: Option<String>,
     },
+    /// The file a [`Command::FetchImage`] downloaded, or why it couldn't.
+    ImageFetched {
+        url: String,
+        result: std::result::Result<PathBuf, String>,
+    },
     /// Messages matching `query`, newest first.
     SearchResults {
         query: String,
@@ -93,6 +103,9 @@ pub enum Event {
     /// New messages from others arrived live: worth a desktop
     /// notification, unless you're looking at that chat.
     Notify(Notification),
+    /// The sign-in is gone (revoked, expired, or signed out elsewhere):
+    /// nothing reaches Graph until you sign in again. Says why.
+    SignedOut(String),
     /// Something failed that you should know about.
     Error(String),
 }
@@ -152,6 +165,18 @@ pub enum SyncStatus {
     Failed {
         reason: String,
     },
+}
+
+/// Sends commands to the core, as [`Api::send`] does.
+#[derive(Clone)]
+pub struct CommandSender(mpsc::WeakUnboundedSender<Command>);
+
+impl CommandSender {
+    pub fn send(&self, command: Command) {
+        if let Some(commands) = self.0.upgrade() {
+            let _ = commands.send(command);
+        }
+    }
 }
 
 /// The running core.
@@ -232,6 +257,7 @@ impl Api {
             outbox: VecDeque::new(),
             sending: false,
             images: options.images_dir.clone(),
+            image_fetches: Arc::new(tokio::sync::Semaphore::new(4)),
             #[cfg(test)]
             opened: hooks.opened,
         };
@@ -249,6 +275,13 @@ impl Api {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Something else that can send commands, such as a frontend's image
+    /// loader. It doesn't keep the core running: after [`Api::shutdown`]
+    /// its commands go nowhere.
+    pub fn sender(&self) -> CommandSender {
+        CommandSender(self.commands.downgrade())
     }
 
     /// Stop: delete the subscription and stop Funnel. Waits at most 12
@@ -286,6 +319,8 @@ struct Core {
     outbox: VecDeque<(u64, String, String)>,
     sending: bool,
     images: PathBuf,
+    /// Images downloaded at once for showing in messages.
+    image_fetches: Arc<tokio::sync::Semaphore>,
     /// Tests get what `Command::Open` would open here instead.
     #[cfg(test)]
     opened: Option<mpsc::UnboundedSender<open::Opening>>,
@@ -347,6 +382,10 @@ enum Done {
     Opened {
         url: String,
         result: Result<()>,
+    },
+    ImageFetched {
+        url: String,
+        result: Result<PathBuf>,
     },
 }
 
@@ -471,7 +510,26 @@ impl Core {
             Command::MarkRead { chat_id } => self.mark(chat_id, false).await,
             Command::MarkUnread { chat_id } => self.mark(chat_id, true).await,
             Command::Open { url } => self.open_url(url),
+            Command::FetchImage { url } => self.fetch_image(url),
         }
+    }
+
+    /// Download an image for showing in the background, a few at a time;
+    /// the result comes back as `Done::ImageFetched`.
+    fn fetch_image(&self, url: String) {
+        let (graph, images, done, fetches) = (
+            self.graph.clone(),
+            self.images.clone(),
+            self.done_tx.clone(),
+            self.image_fetches.clone(),
+        );
+        tokio::spawn(async move {
+            let Ok(_permit) = fetches.acquire().await else {
+                return;
+            };
+            let result = open::fetch_image(&graph, &images, &url).await;
+            let _ = done.send(Done::ImageFetched { url, result });
+        });
     }
 
     /// Open a link or image in the background; the result comes back as
@@ -647,6 +705,15 @@ impl Core {
                 self.emit(Event::Opened {
                     url,
                     error: result.err().map(|e| e.to_string()),
+                });
+            }
+            Done::ImageFetched { url, result } => {
+                if let Err(e) = &result {
+                    tracing::debug!(url, "fetching an image failed: {e}");
+                }
+                self.emit(Event::ImageFetched {
+                    url,
+                    result: result.map_err(|e| e.to_string()),
                 });
             }
         }
@@ -849,9 +916,7 @@ impl Core {
     /// Tell the frontend about errors you can act on.
     fn report(&self, e: &Error) {
         if let Error::AuthRequired(why) = e {
-            self.emit(Event::Error(format!(
-                "Signed out ({why}). Quit and run `comrade login`."
-            )));
+            self.emit(Event::SignedOut(why.clone()));
         }
     }
 
@@ -1074,6 +1139,65 @@ mod tests {
         }
         assert!(opened.try_recv().is_err());
         api.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fetches_images_to_show_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let counted = downloads.clone();
+        let server = TestServer::start(move |req| {
+            if req.path.ends_with("/hostedContents/a/$value") {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Reply::bytes(200, b"\x89PNG\r\n\x1a\n...")
+            } else if req.path.starts_with("/v1.0/me/chats") {
+                Reply::json(200, r#"{"value":[]}"#)
+            } else {
+                Reply::status(404)
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let graph = test_graph(&server, &dir).await;
+        let (api, mut events) = Api::start(
+            graph,
+            Store::open_in_memory().unwrap(),
+            ApiOptions {
+                user_id: ME.into(),
+                push: None,
+                images_dir: dir.path().join("images"),
+            },
+        );
+        let sender = api.sender();
+        let image = server.url("/v1.0/chats/c/messages/1/hostedContents/a/$value");
+        let mut fetch = async |url: String| {
+            sender.send(Command::FetchImage { url: url.clone() });
+            let Event::ImageFetched { url: done, result } = next(&mut events, "fetched", |e| {
+                matches!(e, Event::ImageFetched { .. })
+            })
+            .await
+            else {
+                unreachable!()
+            };
+            assert_eq!(done, url);
+            result
+        };
+        let path = fetch(image.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG\r\n\x1a\n...");
+        assert_eq!(path.extension().unwrap(), "png");
+        // The second time it's already there.
+        assert_eq!(fetch(image).await.unwrap(), path);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        for refused in [
+            "https://example.com/a.png".to_owned(),
+            "file:///etc/passwd".into(),
+            server.url("/v1.0/chats/c/messages/1/hostedContents/gone/$value"),
+        ] {
+            assert!(fetch(refused.clone()).await.is_err(), "{refused}");
+        }
+        // A sender left over doesn't keep the core running.
+        api.shutdown().await;
+        sender.send(Command::Refresh);
     }
 
     #[tokio::test]

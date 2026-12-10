@@ -1,0 +1,645 @@
+//! What to draw: the chat list's rows and the open chat's messages, worked
+//! out from the core's data off the UI thread (see `backend`), so drawing
+//! only lays them out.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use comrade_core::api::{ChatMessages, Message};
+use comrade_core::graph::models::{ChatType, Sender};
+use comrade_core::html;
+use comrade_core::open::web_url;
+use comrade_core::store::{AttachmentKind, ChatSummary};
+use time::{Date, OffsetDateTime, UtcOffset};
+
+/// Messages from the same person this close together share one header.
+const GROUP_GAP_MS: i64 = 5 * 60 * 1000;
+
+/// This machine's UTC offset, for showing times. Set by [`set_local_offset`]
+/// while the process still has one thread.
+static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
+
+/// Read the local UTC offset. Call it first in `main`: it can only be read
+/// safely while the process has one thread.
+pub fn set_local_offset() {
+    let _ = LOCAL_OFFSET.set(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC));
+}
+
+/// A colour, as red, green and blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+/// The palette: dark, like the TUI, and quiet. Grey neutrals, one accent
+/// for what wants attention, and status colours only for status.
+pub mod colors {
+    use super::Rgb;
+
+    /// The chat pane.
+    pub const BACKGROUND: Rgb = Rgb(0x18, 0x18, 0x1b);
+    /// The chat list: a shade darker, so it needs no border.
+    pub const SIDEBAR: Rgb = Rgb(0x13, 0x13, 0x15);
+    /// Raised a little: the compose box, code, images still loading.
+    pub const SURFACE: Rgb = Rgb(0x22, 0x22, 0x26);
+    /// The selected chat; buttons.
+    pub const SELECTED: Rgb = Rgb(0x26, 0x26, 0x2b);
+    /// A chat under the pointer.
+    pub const HOVER: Rgb = Rgb(0x1c, 0x1c, 0x20);
+    /// The few lines left: the jump button's edge.
+    pub const BORDER: Rgb = Rgb(0x2a, 0x2a, 0x30);
+    pub const TEXT: Rgb = Rgb(0xe6, 0xe6, 0xe9);
+    pub const DIM: Rgb = Rgb(0x86, 0x86, 0x8f);
+    /// Links, mentions, unread counts.
+    pub const ACCENT: Rgb = Rgb(0x8c, 0xa6, 0xf8);
+    pub const GOOD: Rgb = Rgb(0x7f, 0xc4, 0x8c);
+    pub const WARN: Rgb = Rgb(0xd9, 0xb0, 0x6c);
+    pub const BAD: Rgb = Rgb(0xe8, 0x80, 0x8a);
+}
+
+/// One row of the chat list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatItem {
+    pub id: String,
+    pub title: String,
+    /// "Robin: see you then"; one line.
+    pub preview: String,
+    /// "14:05" today, "Mon" this week, "7 Dec" this year, else "2025-12-07".
+    pub time: String,
+    /// "3", "3+" when there may be more, "•" for some; "@" in front when
+    /// one mentions you. Empty when read.
+    pub badge: String,
+    pub unread: bool,
+    pub kind: ChatType,
+}
+
+pub fn chat_items(chats: &[ChatSummary]) -> Vec<ChatItem> {
+    let today = today();
+    chats
+        .iter()
+        .map(|c| {
+            let mut badge = match (c.unread, c.unread_more) {
+                (0, false) => String::new(),
+                (0, true) => "•".into(),
+                (n, false) => n.to_string(),
+                (n, true) => format!("{n}+"),
+            };
+            if c.mentioned && !badge.is_empty() {
+                badge.insert(0, '@');
+            }
+            ChatItem {
+                id: c.id.clone(),
+                title: c.title.clone(),
+                preview: c
+                    .preview
+                    .as_deref()
+                    .and_then(|p| p.lines().next())
+                    .unwrap_or_default()
+                    .to_owned(),
+                time: c
+                    .last_message_at
+                    .map(|t| list_time(t, today))
+                    .unwrap_or_default(),
+                badge,
+                unread: c.is_unread(),
+                kind: c.chat_type,
+            }
+        })
+        .collect()
+}
+
+/// The open chat, ready to draw.
+#[derive(Debug, Clone)]
+pub struct Messages {
+    pub chat_id: String,
+    /// Oldest first.
+    pub items: Vec<MessageItem>,
+    /// The chat's first message is included.
+    pub at_start: bool,
+    /// Older messages are on their way.
+    pub loading_older: bool,
+}
+
+/// A message's content, top to bottom.
+pub type Blocks = Arc<Vec<Block>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    /// A paragraph as Teams wrote it, in styled pieces; drawing wraps it.
+    /// Empty, it's a blank line.
+    Text(Vec<Piece>),
+    /// An image, on a line of its own.
+    Image(html::InlineImage),
+}
+
+/// One message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageItem {
+    pub id: String,
+    /// "Today", "Yesterday", "Monday 7 December": the day starts here.
+    pub day: Option<String>,
+    /// The sender and time, on the first of a run of messages from one
+    /// person.
+    pub header: Option<Header>,
+    /// A system event ("Robin added Megan"), drawn as one dim line with
+    /// its time.
+    pub event: Option<Event>,
+    /// The text and images.
+    pub blocks: Blocks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// A name, or "You".
+    pub name: String,
+    /// "14:02"
+    pub time: String,
+    /// Sent by an app (a bot), not a person.
+    pub app: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub text: String,
+    pub time: String,
+}
+
+/// A piece of text with one style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    pub style: Style,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    /// Monospace, on [`colors::SURFACE`].
+    pub code: bool,
+    /// In [`colors::ACCENT`], underlined; clicking opens this address.
+    pub link: Option<String>,
+    /// `@Name`, bold in [`colors::ACCENT`].
+    pub mention: bool,
+    /// A mention of you: as a mention, on a wash of [`colors::ACCENT`].
+    pub mention_you: bool,
+    /// In [`colors::DIM`]: placeholders, "(edited)", a link's site.
+    pub dim: bool,
+}
+
+/// Turns the core's messages into [`Messages`], keeping each message's
+/// rendered text from one list to the next, as rendering the HTML is the
+/// expensive part and the core sends the whole list on every change.
+#[derive(Default)]
+pub struct MessageCache {
+    chat_id: String,
+    /// Message ID → (modified at, its blocks).
+    rendered: HashMap<String, (i64, Blocks)>,
+}
+
+impl MessageCache {
+    pub fn messages(&mut self, m: &ChatMessages) -> Messages {
+        if self.chat_id != m.chat_id {
+            self.chat_id = m.chat_id.clone();
+            self.rendered.clear();
+        }
+        let mut rendered = HashMap::with_capacity(m.messages.len());
+        let items = message_items(&m.messages, |message| {
+            let row = &message.row;
+            let blocks = match self.rendered.remove(&row.id) {
+                Some((at, blocks)) if at == row.modified_at => blocks,
+                _ => Arc::new(blocks(message)),
+            };
+            rendered.insert(row.id.clone(), (row.modified_at, blocks.clone()));
+            blocks
+        });
+        self.rendered = rendered;
+        Messages {
+            chat_id: m.chat_id.clone(),
+            items,
+            at_start: m.at_start,
+            loading_older: m.loading_older,
+        }
+    }
+}
+
+/// The messages to draw, oldest first; `text` gives each one's blocks.
+fn message_items(
+    messages: &[Message],
+    mut text: impl FnMut(&Message) -> Blocks,
+) -> Vec<MessageItem> {
+    let today = today();
+    let mut items = Vec::with_capacity(messages.len());
+    let mut previous: Option<&Message> = None;
+    for m in messages {
+        let row = &m.row;
+        let date = local(row.created_at).date();
+        let new_day = previous.is_none_or(|p| local(p.row.created_at).date() != date);
+        let day = new_day.then(|| day_label(date, today));
+        if row.sender == Sender::System {
+            items.push(MessageItem {
+                id: row.id.clone(),
+                day,
+                header: None,
+                event: Some(Event {
+                    text: m.event_text.as_deref().unwrap_or("System event").to_owned(),
+                    time: clock(row.created_at),
+                }),
+                blocks: Arc::default(),
+            });
+            previous = Some(m);
+            continue;
+        }
+        let continues = !new_day
+            && previous.is_some_and(|p| {
+                p.row.sender != Sender::System
+                    && same_sender(&p.row.sender, &row.sender)
+                    && row.created_at - p.row.created_at < GROUP_GAP_MS
+            });
+        let header = (!continues).then(|| Header {
+            name: if m.mine {
+                "You".into()
+            } else {
+                row.sender.name().unwrap_or("Unknown").to_owned()
+            },
+            time: clock(row.created_at),
+            app: matches!(row.sender, Sender::Application { .. }),
+        });
+        items.push(MessageItem {
+            id: row.id.clone(),
+            day,
+            header,
+            event: None,
+            blocks: text(m),
+        });
+        previous = Some(m);
+    }
+    items
+}
+
+/// A message's paragraphs and images, then its attachments, deleted and
+/// edited markers.
+fn blocks(m: &Message) -> Vec<Block> {
+    let row = &m.row;
+    let dim = |text: &str, italic| Piece {
+        text: text.to_owned(),
+        style: Style {
+            dim: true,
+            italic,
+            ..Style::default()
+        },
+    };
+    if row.deleted_at.is_some() {
+        return vec![Block::Text(vec![dim("Message deleted", true)])];
+    }
+    let blank = |pieces: &[Piece]| pieces.iter().all(|piece| piece.text.trim().is_empty());
+    let mut blocks = Vec::new();
+    // The width only matters for preformatted blocks, which html2text
+    // wraps itself; drawing wraps everything else to the window.
+    for line in html::styled_lines(&row.body_html, 100_000, &m.mentions_you) {
+        let mut pieces = Vec::new();
+        let mut images = false;
+        for run in line {
+            if let Some(image) = run.style.image {
+                // An image breaks the line: text before it, the image, the
+                // text after it.
+                let before = std::mem::take(&mut pieces);
+                if !blank(&before) {
+                    blocks.push(Block::Text(before));
+                }
+                blocks.push(Block::Image(image));
+                images = true;
+            } else {
+                pieces.push(Piece {
+                    style: style(&run.style),
+                    text: run.text,
+                });
+            }
+        }
+        if !images || !blank(&pieces) {
+            blocks.push(Block::Text(pieces));
+        }
+    }
+    // Teams' trailing empty paragraphs would leave gaps under messages.
+    while blocks
+        .last()
+        .is_some_and(|b| matches!(b, Block::Text(pieces) if blank(pieces)))
+    {
+        blocks.pop();
+    }
+    for attachment in &row.attachments {
+        if let Some(placeholder) = attachment.placeholder() {
+            let mut piece = dim(&placeholder, false);
+            if attachment.kind == AttachmentKind::File {
+                piece.style.link = attachment.url.as_deref().and_then(web_url);
+            }
+            blocks.push(Block::Text(vec![piece]));
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(Block::Text(vec![dim("(no text)", false)]));
+    }
+    if row.edited_at.is_some() {
+        match blocks.last_mut() {
+            Some(Block::Text(pieces)) => pieces.push(dim(" (edited)", false)),
+            _ => blocks.push(Block::Text(vec![dim("(edited)", false)])),
+        }
+    }
+    blocks
+}
+
+fn style(s: &html::RunStyle) -> Style {
+    Style {
+        bold: s.bold,
+        italic: s.italic,
+        strike: s.strike,
+        code: s.code || s.pre,
+        // Only what the core will open: http, https and mailto.
+        link: s.link.as_deref().and_then(web_url),
+        mention: s.mention,
+        mention_you: s.mention_of_you,
+        dim: s.site,
+    }
+}
+
+fn same_sender(a: &Sender, b: &Sender) -> bool {
+    a.kind() == b.kind() && a.id().is_some() && a.id() == b.id()
+}
+
+// ---------------------------------------------------------------- time
+
+fn local(ms: i64) -> OffsetDateTime {
+    let offset = LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC);
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+        .to_offset(offset)
+}
+
+fn today() -> Date {
+    local(comrade_core::timestamp::now_ms()).date()
+}
+
+/// "14:05"
+pub fn clock(ms: i64) -> String {
+    let t = local(ms);
+    format!("{:02}:{:02}", t.hour(), t.minute())
+}
+
+/// "14:05" today, "Mon" this week, "7 Dec" this year, else "2025-12-07".
+fn list_time(ms: i64, today: Date) -> String {
+    let date = local(ms).date();
+    let days = (today - date).whole_days();
+    if days <= 0 {
+        clock(ms)
+    } else if days < 7 {
+        short(&date.weekday().to_string())
+    } else if date.year() == today.year() {
+        format!("{} {}", date.day(), short(&date.month().to_string()))
+    } else {
+        format!(
+            "{}-{:02}-{:02}",
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        )
+    }
+}
+
+/// "Today", "Yesterday", "Monday 7 December", "Monday 7 December 2025".
+fn day_label(date: Date, today: Date) -> String {
+    match (today - date).whole_days() {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ if date.year() == today.year() => {
+            format!("{} {} {}", date.weekday(), date.day(), date.month())
+        }
+        _ => format!(
+            "{} {} {} {}",
+            date.weekday(),
+            date.day(),
+            date.month(),
+            date.year()
+        ),
+    }
+}
+
+fn short(name: &str) -> String {
+    name.chars().take(3).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use comrade_core::store::{AttachmentRow, MessageRow};
+
+    use super::*;
+
+    const HOUR: i64 = 3_600_000;
+
+    fn robin() -> Sender {
+        Sender::User {
+            id: Some("u1".into()),
+            name: Some("Robin Kline".into()),
+        }
+    }
+
+    fn message(id: &str, sender: Sender, at: i64, html: &str) -> Message {
+        Message {
+            row: MessageRow {
+                chat_id: "c".into(),
+                id: id.into(),
+                message_type: "message".into(),
+                sender,
+                created_at: at,
+                modified_at: at,
+                edited_at: None,
+                deleted_at: None,
+                reply_to_id: None,
+                body_html: html.into(),
+                body_text: String::new(),
+                attachments: Vec::new(),
+                event_detail: None,
+                mentions: Vec::new(),
+            },
+            event_text: None,
+            mine: false,
+            mentions_you: Vec::new(),
+        }
+    }
+
+    fn items(messages: &[Message]) -> Vec<MessageItem> {
+        MessageCache::default()
+            .messages(&ChatMessages {
+                chat_id: "c".into(),
+                messages: messages.to_vec(),
+                at_start: true,
+                loading_older: false,
+            })
+            .items
+    }
+
+    fn text(item: &MessageItem) -> Vec<String> {
+        item.blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text(pieces) => pieces.iter().map(|piece| piece.text.as_str()).collect(),
+                Block::Image(image) => format!("<{}>", image.url),
+            })
+            .collect()
+    }
+
+    fn pieces(item: &MessageItem) -> Vec<&Piece> {
+        item.blocks
+            .iter()
+            .flat_map(|block| match block {
+                Block::Text(pieces) => pieces.as_slice(),
+                Block::Image(_) => &[],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_runs_of_messages_and_marks_days() {
+        let now = comrade_core::timestamp::now_ms();
+        let yesterday = now - 24 * HOUR;
+        let mut mine = message(
+            "4",
+            Sender::User {
+                id: Some("me".into()),
+                name: Some("Me".into()),
+            },
+            now,
+            "<p>ok</p>",
+        );
+        mine.mine = true;
+        let mut event = message("5", Sender::System, now + 1, "");
+        event.event_text = Some("Robin added Megan".into());
+        let items = items(&[
+            message("1", robin(), yesterday, "<p>first</p>"),
+            message("2", robin(), yesterday + 60_000, "<p>second</p>"),
+            message("3", robin(), now, "<p>next day</p>"),
+            mine,
+            event,
+        ]);
+        let shape: Vec<(Option<&str>, Option<&str>)> = items
+            .iter()
+            .map(|m| (m.day.as_deref(), m.header.as_ref().map(|h| h.name.as_str())))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (Some("Yesterday"), Some("Robin Kline")),
+                (None, None),
+                (Some("Today"), Some("Robin Kline")),
+                (None, Some("You")),
+                (None, None),
+            ]
+        );
+        assert_eq!(text(&items[1]), ["second"]);
+        assert_eq!(items[4].event.as_ref().unwrap().text, "Robin added Megan");
+    }
+
+    #[test]
+    fn styles_links_mentions_and_markers() {
+        let now = comrade_core::timestamp::now_ms();
+        let mut m = message(
+            "1",
+            robin(),
+            now,
+            r#"<p><b>Hi</b> <a href="https://github.com/o/r/pull/1">the PR</a> and <a href="javascript:alert(1)">this</a></p><p></p>"#,
+        );
+        m.row.edited_at = Some(now);
+        m.row.attachments = vec![AttachmentRow {
+            kind: AttachmentKind::File,
+            name: Some("report.pdf".into()),
+            url: Some("https://contoso.sharepoint.com/r/report.pdf".into()),
+        }];
+        let item = &items(&[m])[0];
+        let pieces = pieces(item);
+        let find = |t: &str| pieces.iter().find(|p| p.text.contains(t)).unwrap();
+        assert!(find("Hi").style.bold);
+        assert_eq!(
+            find("the PR").style.link.as_deref(),
+            Some("https://github.com/o/r/pull/1")
+        );
+        assert_eq!(find("this").style.link, None, "no javascript: links");
+        assert_eq!(
+            find("report.pdf").style.link.as_deref(),
+            Some("https://contoso.sharepoint.com/r/report.pdf")
+        );
+        let last = *pieces.last().unwrap();
+        assert_eq!((last.text.as_str(), last.style.dim), (" (edited)", true));
+        assert_eq!(item.blocks.len(), 2, "the empty paragraph is dropped");
+    }
+
+    #[test]
+    fn images_get_lines_of_their_own() {
+        let now = comrade_core::timestamp::now_ms();
+        let html = concat!(
+            r#"<p>Look</p><p><img src="https://g.example/a/$value" alt="image" width="250" height="190"></p>"#,
+            r#"<p>before <img src="https://g.example/b/$value"> after</p><p><img src="https://g.example/c/$value"></p><p></p>"#,
+        );
+        let mut m = message("1", robin(), now, html);
+        m.row.edited_at = Some(now);
+        let item = &items(&[m])[0];
+        assert_eq!(
+            text(item),
+            [
+                "Look",
+                "<https://g.example/a/$value>",
+                "before ",
+                "<https://g.example/b/$value>",
+                " after",
+                "<https://g.example/c/$value>",
+                "(edited)",
+            ]
+        );
+        let Block::Image(image) = &item.blocks[1] else {
+            panic!("not an image");
+        };
+        assert_eq!(image.size, Some((250, 190)));
+    }
+
+    #[test]
+    fn keeps_rendered_text_until_a_message_changes() {
+        let now = comrade_core::timestamp::now_ms();
+        let mut cache = MessageCache::default();
+        let mut list = ChatMessages {
+            chat_id: "c".into(),
+            messages: vec![message("1", robin(), now, "<p>one</p>")],
+            at_start: true,
+            loading_older: false,
+        };
+        let first = cache.messages(&list).items[0].blocks.clone();
+        let again = cache.messages(&list).items[0].blocks.clone();
+        assert!(Arc::ptr_eq(&first, &again), "rendered once");
+        list.messages[0].row.body_html = "<p>edited</p>".into();
+        list.messages[0].row.modified_at += 1;
+        let edited = cache.messages(&list).items[0].blocks.clone();
+        assert!(matches!(&edited[0], Block::Text(pieces) if pieces[0].text == "edited"));
+    }
+
+    #[test]
+    fn chat_rows() {
+        let chat = |unread, more, mentioned| ChatSummary {
+            id: "c".into(),
+            chat_type: ChatType::Group,
+            title: "Release planning".into(),
+            last_message_at: Some(comrade_core::timestamp::now_ms()),
+            unread,
+            unread_more: more,
+            mentioned,
+            preview: Some("Robin: see you\nthen".into()),
+        };
+        let rows = chat_items(&[
+            chat(0, false, false),
+            chat(3, false, false),
+            chat(3, true, true),
+            chat(0, true, false),
+        ]);
+        let badges: Vec<(&str, bool)> = rows.iter().map(|r| (r.badge.as_str(), r.unread)).collect();
+        assert_eq!(
+            badges,
+            [("", false), ("3", true), ("@3+", true), ("•", true)]
+        );
+        assert_eq!(rows[0].preview, "Robin: see you");
+    }
+}

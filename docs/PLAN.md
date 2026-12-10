@@ -105,7 +105,7 @@ One Cargo workspace with three crates. `core` holds all Teams logic, including t
 
 The keyring, the SQLite file and desktop notifications sit outside the program.
 
-- **Threads:** the core runs as tasks on a tokio runtime. The TUI drives its own loop on that same runtime; GPUI (M5) will start the runtime on its own thread, which keeps GPUI's executor and tokio apart. `rusqlite` calls block, so the store gets its own thread and the async code talks to it over a channel.
+- **Threads:** the core runs as tasks on a tokio runtime. The TUI drives its own loop on that same runtime; the GUI starts the runtime on its own threads, which keeps GPUI's executor and tokio apart. `rusqlite` calls block, so the store gets its own thread and the async code talks to it over a channel.
 - **Channels:** frontends send `Command`s and receive `Event`s over two tokio `mpsc` channels. Only one frontend runs at a time, so there's no need for `broadcast`, which silently drops events for a receiver that falls behind.
 - **Later daemon:** derive `Serialize` and `Deserialize` on `Command` and `Event` so the core can move into a separate process without redesign.
 - **Notification source:** the push module hands each raw notification body to one handler. Funnel delivers it to the local listener; the [Cloudflare Worker fallback](#fallback-cloudflare-worker-relay) would deliver it over a WebSocket instead. Nothing else changes between the two.
@@ -133,14 +133,15 @@ comrade/
 │                       # view.rs (state, input), keys.rs (key bindings),
 │                       # draw.rs (drawing), watch.rs
 ├── packaging/arch/     # PKGBUILD for comrade-git
-└── gui/src/main.rs     # package comrade-gui, added in M5
+└── gui/src/           # package comrade-gui (M5): lib.rs (startup), backend.rs
+                        # (core on tokio), model.rs (view rows), window.rs (views)
 ```
 
 Packages are prefixed `comrade-`; a package called plain `core` would collide with Rust's built-in `core` crate, and Cargo warns about it.
 
 **Core dependencies:** `tokio`, `reqwest` (rustls with the system's CA store), `serde` / `serde_json`, `keyring-core` with `zbus-secret-service-keyring-store`, `rusqlite` (bundled, with FTS5), `axum` (webhook listener, M3), `zbus` (logind sleep handling and desktop notifications, M3), `time` (RFC 3339 parsing), `html2text`, `webbrowser`, `sha2` / `base64` / `getrandom` (PKCE and random tokens), `percent-encoding` / `url`, `toml`, `thiserror`, `tracing`, `directories`. The OAuth flows are hand-written (about 300 lines) rather than the `oauth2` crate: Entra needs only two flows, and its quirks (scope on refresh, AADSTS errors) are easier to handle directly. The zbus-based keyring store is pure Rust, so building needs no libdbus headers, and it shares `zbus` with the sleep handling. Desktop notifications call `org.freedesktop.Notifications` directly through the same `zbus` rather than `notify-rust`, which would build a second zbus version. Tailscale's state comes from `tailscale status --json` and `tailscale funnel status --json`, and the single-instance lock uses `std::fs::File::try_lock`.
 
-**Frontend dependencies:** `ratatui`, `crossterm`, `tui-textarea` and `arboard` for the TUI (for clipboard over SSH, fall back to the OSC 52 escape sequence); `gpui` and `gpui-component` pinned to one git commit for the GUI.
+**Frontend dependencies:** `ratatui`, `crossterm`, `tui-textarea` and `arboard` for the TUI (for clipboard over SSH, fall back to the OSC 52 escape sequence); for the GUI, `gpui-pre` and `gpui-pre-platform` (weekly crates.io snapshots of Zed's GPUI) and `gpui-component`, pinned to exact versions. [prototypes/README.md](../prototypes/README.md) explains the choice of GPUI.
 
 ## Sign-in and token storage
 
@@ -374,9 +375,16 @@ Live updates were built before M2, since the subscription was the last open ques
 
 **M5 GPUI frontend**
 
-- [ ] `comrade-gui` crate with GPUI and gpui-component pinned to one commit
-- [ ] Bridge core events into GPUI with a channel read in `cx.spawn`
-- [ ] Chat list, message view and compose box using gpui-component widgets
+- [x] Choose the toolkit by measuring: iced, Slint, zgui and GPUI prototypes on the real core and a 1500-message chat (memory, scroll CPU, GPU busy). GPUI won: the least memory of the GPU renderers, flat with chat length, and styled text runs, which Slint lacks. See [prototypes/README.md](../prototypes/README.md)
+- [x] `comrade-gui` crate with GPUI and gpui-component pinned: `gpui-pre =0.3.16` (Zed's main, 2026-12-07) and `gpui-component =0.13.0`, with `Cargo.lock` committed. Zed's main follows the newest stable Rust, so the GUI needs Rust 1.100 (`std::mem::DropGuard`) while the core and the TUI still build with 1.89. `cargo build` still builds only the core and the TUI; the GUI is `-p comrade-gui`, and the PKGBUILD doesn't test or package it yet
+- [x] Bridge core events into GPUI: the core runs on a 2-thread tokio runtime; a task there turns `Event`s into view rows (chat rows, message paragraphs, cached per message) and sends them over a channel read in `cx.spawn_in`, which applies only the newest chat list and messages of each batch. Startup (config, lock, sign-in in the browser with the address shown, store, push) runs there too, with a "Try again" screen when it fails. Ctrl+Q, closing the window and SIGTERM shut the core down cleanly
+- [x] Chat list, message view and compose box: a `uniform_list` of chats (badges, mentions, bold unread), gpui-component's `MessageScroller` for the messages (stays at the bottom, keeps its place when rows change, loads older ones at the top, a button back to the newest) with styled runs for bold, italic, code, strike, mentions and clickable links, and its auto-growing `Textarea` (Enter sends, Shift+Enter new line, drafts per chat, a failed send goes back in the box). Mark read, notifications, the window title count, and push, sync and error status as in the TUI. `cargo run -p comrade-gui --example demo` runs it offline on generated chats
+- [x] `Event::SignedOut` from the core, so each frontend says what to do: the TUI to run `comrade login`, the GUI to reopen and sign in
+- [ ] Try it for real: sign in, live updates, notifications and links on the desktop it's meant for (only checked under Xvfb so far)
+- [ ] Search, mark unread, the list of links and images, and key bindings in the config file
+- [x] Images in messages: the core keeps each `<img>`'s address and the size Teams gave it, and `Command::FetchImage` downloads it into the image cache (Teams' own with the token, Giphy's GIFs without; other sites refused) four at a time. The window asks only for images on screen, reserves their space from that size so nothing jumps, decodes and scales them down to their shown size off the UI thread (GIFs and WebPs keep their animation up to 12 MB), keeps at most 64 MB decoded, longest unseen let go first and freed from the GPU's atlas too, and opens one full size on a click. Images without alt text now show as `[image]` in the TUI too
+- [ ] Select and copy message text
+- [ ] Package it
 
 ## Risks and open questions
 
@@ -400,7 +408,7 @@ The biggest risk is tenant policy, not code, so `comrade check` comes first.
 | Read state from other devices isn't pushed | Unread markers lag | Refreshed on catch-up sync and when you open a chat |
 | Notification latency | Graph averages under 10 s for chat messages, at most 1 minute | Accept it |
 | HTML message bodies | Lossy rendering in the TUI | Keep raw HTML; GPUI can render more later |
-| GPUI API churn | Breakage on update | Pin GPUI and gpui-component to one git commit; commit `Cargo.lock` |
+| GPUI API churn | Breakage on update | Pin `gpui-pre` and `gpui-component` to exact versions and update them together; commit `Cargo.lock` |
 | Company policy on unofficial clients | Disallowed tool | Confirm with IT. The app uses your own registration, delegated scopes and Microsoft's documented change-notification route; notification IDs stay on your machine, and Tailscale only passes along encrypted traffic. Mention that the machine has a public HTTPS address through Funnel |
 | Your presence while using only this client | Colleagues see you as Away or Offline | Later: set your own presence through Graph |
 

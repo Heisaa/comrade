@@ -1,11 +1,13 @@
 # comrade
 
 A small Microsoft Teams chat client in Rust, built on the official Microsoft
-Graph API. Terminal UI first, GPUI later. See [docs/PLAN.md](docs/PLAN.md).
+Graph API, in the terminal and in a desktop window (GPUI). See
+[docs/PLAN.md](docs/PLAN.md).
 
 Status: sign-in, Graph client and cache (M1), the chat view (M2), live
 updates, replying and desktop notifications (M3), and search, mentions,
-mark unread, key bindings, links and an Arch package (M4).
+mark unread, key bindings, links and an Arch package (M4). The desktop
+window (M5) is in progress: see [Desktop window](#desktop-window).
 
 ## Try it
 
@@ -96,9 +98,52 @@ mark unread, key bindings, links and an Arch package (M4).
 
 Files: config in `~/.config/comrade/`, cache in `~/.local/share/comrade/`,
 log and lock in `~/.local/state/comrade/` (`COMRADE_LOG=debug` for more),
-images you opened in `~/.cache/comrade/images/`.
+images you opened (or the window showed) in `~/.cache/comrade/images/`.
 The refresh token is kept in the Secret Service keyring, or in
 `~/.local/state/comrade/refresh-token` (mode 0600) when no keyring is running.
+
+## Desktop window
+
+The same chats in a window, on GPUI (Zed's UI framework) and gpui-component.
+It's M5, in progress: the chat list, the messages (older ones load as you
+scroll up), clickable links and files, images in messages, the compose box,
+marking chats read, desktop notifications and the status line work; search,
+mark unread, the list of links and images, and key bindings don't yet.
+
+Images show in their messages, at the size Teams showed them (at most
+480×360), and GIFs move while the window has focus. Clicking one opens it
+full size in your image viewer. They're downloaded when they first come into
+view, into the same cache as the images you open from the terminal: Teams'
+own with your sign-in, and GIFs from Giphy (Teams' GIF picker) without it.
+Images from other sites aren't fetched; they stay a line you can click to
+open in the browser. The window keeps at most 64 MB of images decoded and
+lets go of the ones seen longest ago first.
+
+```sh
+cargo build --release -p comrade-gui
+./target/release/comrade-gui
+```
+
+It uses the same setup, sign-in and cache as `comrade`, and only one of the
+two runs at a time. Set it up with `comrade init` (or `comrade check`) first;
+when the sign-in is missing, the window signs you in in your browser. Enter
+sends, Shift+Enter starts a new line, Ctrl+R (or F5) fetches what changed and
+Ctrl+Q quits. Unsent text stays with its chat, and a message that fails to
+send goes back into the box.
+
+Building it needs Rust 1.100 or newer (`rustup update stable`) and the
+development files of fontconfig, libxkbcommon (with its X11 part), libxcb
+and Wayland, which on Arch come with the libraries themselves. GPUI is big:
+the first build takes several minutes. It draws with Vulkan, so it needs
+your GPU's Vulkan driver (`vulkan-radeon`, `vulkan-intel` or NVIDIA's), and
+gpui-component expects the DejaVu fonts (`ttf-dejavu`) to be installed.
+
+To try the window without your account, on generated chats (offline:
+nothing reaches Teams, and sending fails):
+
+```sh
+cargo run --release -p comrade-gui --example demo
+```
 
 ## Install on Arch Linux
 

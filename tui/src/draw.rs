@@ -861,7 +861,7 @@ fn run_style(s: &RunStyle) -> Style {
     } else if s.mention {
         style = style.fg(ACCENT).add_modifier(Modifier::BOLD);
     }
-    if s.image {
+    if s.image.is_some() {
         style = style.add_modifier(Modifier::DIM | Modifier::ITALIC);
     }
     if s.site {

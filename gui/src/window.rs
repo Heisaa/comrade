@@ -1,0 +1,1371 @@
+//! The window: the chat list on the left, with how live updates and syncing
+//! are going at its foot; the open chat's messages and the compose box on
+//! the right, in a column. While the core starts, or if it can't, the window
+//! says what's happening instead.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use comrade_core::api::{Api, Command, Event, SyncStatus};
+use comrade_core::notify::DesktopNotifier;
+use comrade_core::push::PushStatus;
+use gpui::{
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontStyle,
+    FontWeight, Hsla, InteractiveText, KeyBinding, ListAlignment, ObjectFit, SharedString,
+    StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextRun,
+    UnderlineStyle, Window, actions, div, font, img, prelude::*, px, uniform_list,
+};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
+
+use crate::backend::{self, Source, Update};
+use crate::images::{self, Images, Look};
+use crate::model::{Block, ChatItem, MessageItem, Messages, Piece, Rgb, clock, colors};
+
+/// How tall a message counts as until it has been on screen, for the
+/// scroll bar.
+const ESTIMATED_MESSAGE: f32 = 48.0;
+/// The box an image of unknown size gets until it's here.
+const PLACEHOLDER: (f32, f32) = (240.0, 160.0);
+const SIDEBAR_WIDTH: f32 = 300.0;
+/// The chat list's heading and the chat's title line.
+const HEADER_HEIGHT: f32 = 56.0;
+/// The open chat is a column this wide at most, padding included,
+/// centred in its pane, so lines stay short enough to read.
+const COLUMN_WIDTH: f32 = 820.0;
+/// The column's padding on each side.
+const COLUMN_PADDING: f32 = 28.0;
+
+actions!(comrade, [Refresh, Quit]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("ctrl-r", Refresh, None),
+        KeyBinding::new("f5", Refresh, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
+}
+
+/// The desktop's fonts, by name: GPUI resolves families by name only.
+#[derive(Debug, Clone)]
+pub struct Fonts {
+    pub sans: SharedString,
+    pub mono: SharedString,
+}
+
+impl Fonts {
+    /// Ask fontconfig, as GPUI's own default on Linux is Zed's font.
+    pub fn from_fontconfig() -> Self {
+        let family = |pattern: &str| -> Option<SharedString> {
+            let output = std::process::Command::new("fc-match")
+                .args(["-f", "%{family[0]}", pattern])
+                .output()
+                .ok()?;
+            let name = String::from_utf8(output.stdout).ok()?;
+            (output.status.success() && !name.is_empty()).then(|| name.into())
+        };
+        Self {
+            sans: family("sans-serif").unwrap_or_else(|| ".SystemUIFont".into()),
+            mono: family("monospace").unwrap_or_else(|| ".ZedMono".into()),
+        }
+    }
+}
+
+enum Phase {
+    /// Starting the core: what it's doing.
+    Starting(String),
+    /// Waiting for you to sign in in the browser.
+    SignIn {
+        text: String,
+        url: String,
+    },
+    /// The core couldn't start, and why.
+    Failed(String),
+    Running,
+}
+
+struct OpenChat {
+    id: String,
+    /// Oldest first; shared with the list's row renderer.
+    messages: Arc<Vec<MessageItem>>,
+    at_start: bool,
+    loading_older: bool,
+    /// Asked for older messages, and they haven't come yet.
+    older_requested: bool,
+    /// Asked the core to mark the chat read since it was last unread.
+    mark_read_sent: bool,
+}
+
+impl OpenChat {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            messages: Arc::default(),
+            at_start: false,
+            loading_older: false,
+            older_requested: false,
+            mark_read_sent: false,
+        }
+    }
+}
+
+/// A message on its way to Graph.
+struct Pending {
+    local_id: u64,
+    chat_id: String,
+    text: String,
+}
+
+pub struct Comrade {
+    source: Source,
+    runtime: tokio::runtime::Handle,
+    fonts: Fonts,
+    phase: Phase,
+    api: Option<Api>,
+    notifier: Option<Arc<DesktopNotifier>>,
+    chats: Arc<Vec<ChatItem>>,
+    open: Option<OpenChat>,
+    /// The window's own focus, so its keys work before anything in it
+    /// has focus.
+    focus: FocusHandle,
+    scroller: Entity<MessageScrollerState>,
+    compose: Entity<TextareaState>,
+    /// The images in messages, decoded.
+    images: Entity<Images>,
+    /// Unsent text in chats other than the open one.
+    drafts: HashMap<String, String>,
+    pending: Vec<Pending>,
+    last_local_id: u64,
+    push: Option<PushStatus>,
+    sync: Option<SyncStatus>,
+    /// The last thing that went wrong; clicking it dismisses it.
+    error: Option<String>,
+    /// Being opened, for the status line: its URL and what it is.
+    opening: Option<(String, String)>,
+    /// Chats with a desktop notification showing.
+    notified: HashSet<String>,
+    /// The window has focus.
+    active: bool,
+    title: String,
+    /// Reads the backend's updates.
+    _updates: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Comrade {
+    pub fn new(
+        source: Source,
+        runtime: tokio::runtime::Handle,
+        fonts: Fonts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let scroller = cx.new(|cx| {
+            MessageScrollerState::new(0, cx)
+                .with_alignment(ListAlignment::Bottom)
+                .with_uniform_item_height(px(ESTIMATED_MESSAGE))
+        });
+        let compose = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .placeholder("Write a message")
+                .submit_on_enter(true)
+        });
+        let images = cx.new(|_| Images::default());
+        let subscriptions = vec![
+            cx.subscribe_in(&compose, window, Self::on_compose),
+            // An image arrived: draw it.
+            cx.observe(&images, |_, _, cx| cx.notify()),
+            // The scroller notifies when it scrolls.
+            cx.observe(&scroller, |this, _, cx| this.scrolled(cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.active = window.is_window_active();
+                this.mark_read_if_looking(cx);
+            }),
+            // Delete the subscription and stop Funnel on the way out.
+            cx.on_app_quit(|this, _| {
+                if let Some(api) = this.api.take() {
+                    this.runtime.block_on(api.shutdown());
+                }
+                async {}
+            }),
+        ];
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let mut this = Self {
+            source,
+            runtime,
+            fonts,
+            phase: Phase::Starting("Starting…".into()),
+            api: None,
+            notifier: None,
+            chats: Arc::default(),
+            open: None,
+            focus,
+            scroller,
+            compose,
+            images,
+            drafts: HashMap::new(),
+            pending: Vec::new(),
+            last_local_id: 0,
+            push: None,
+            sync: None,
+            error: None,
+            opening: None,
+            notified: HashSet::new(),
+            active: window.is_window_active(),
+            title: String::new(),
+            _updates: None,
+            _subscriptions: subscriptions,
+        };
+        this.start(window, cx);
+        this
+    }
+
+    /// Start the core, and apply what it sends as it comes.
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.phase = Phase::Starting("Starting…".into());
+        let mut updates = backend::start(self.source.clone(), &self.runtime);
+        self._updates = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(first) = updates.recv().await {
+                // Whatever else has arrived too, so a burst is drawn once.
+                let mut batch = vec![first];
+                while let Ok(next) = updates.try_recv() {
+                    batch.push(next);
+                }
+                let applied = this.update_in(cx, |view, window, cx| {
+                    for update in latest(batch) {
+                        view.apply(update, window, cx);
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        match update {
+            Update::Starting(text) => self.phase = Phase::Starting(text),
+            Update::SignIn { text, url } => self.phase = Phase::SignIn { text, url },
+            Update::Failed(text) => {
+                self.phase = Phase::Failed(text);
+                self.api = None;
+            }
+            Update::Ready { api, notifier } => {
+                let sender = api.sender();
+                self.images.update(cx, |images, _| images.connect(sender));
+                self.api = Some(api);
+                self.notifier = notifier;
+                self.phase = Phase::Running;
+            }
+            Update::Chats(chats) => {
+                self.chats = Arc::new(chats);
+                // Read now (here or elsewhere): mark it read again when
+                // something new arrives.
+                let read = self
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| self.chat(&o.id).is_some_and(|c| !c.unread));
+                if read && let Some(open) = &mut self.open {
+                    open.mark_read_sent = false;
+                }
+                self.mark_read_if_looking(cx);
+            }
+            Update::Messages(messages) => self.show_messages(messages, cx),
+            Update::Core(event) => self.on_event(event, window, cx),
+            Update::Quit => cx.quit(),
+        }
+    }
+
+    fn on_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Sent {
+                local_id,
+                chat_id,
+                error,
+            } => {
+                let Some(at) = self.pending.iter().position(|p| p.local_id == local_id) else {
+                    return;
+                };
+                let pending = self.pending.remove(at);
+                if let Some(error) = error {
+                    self.restore_unsent(&chat_id, &pending.text, window, cx);
+                    self.error = Some(format!(
+                        "Couldn't send: {error}. The message is back in its compose box."
+                    ));
+                }
+            }
+            Event::ImageFetched { url, result } => {
+                self.images
+                    .update(cx, |images, cx| images.fetched(url, result, cx));
+            }
+            Event::Opened { url, error } => {
+                let what = match self.opening.take() {
+                    Some((opening, what)) if opening == url => what,
+                    other => {
+                        self.opening = other;
+                        url
+                    }
+                };
+                if let Some(error) = error {
+                    self.error = Some(format!("Couldn't open {what}: {error}"));
+                }
+            }
+            Event::Notify(notification) => {
+                if self.looking_at() == Some(notification.chat_id.as_str()) {
+                    return;
+                }
+                if let Some(notifier) = self.notifier.clone() {
+                    self.notified.insert(notification.chat_id.clone());
+                    self.runtime
+                        .spawn(async move { notifier.show(&notification).await });
+                }
+            }
+            Event::Push(status) => self.push = Some(status),
+            Event::Sync(status) => self.sync = Some(status),
+            // It signs in by itself at start.
+            Event::SignedOut(why) => {
+                self.error = Some(format!(
+                    "Signed out ({why}). Close comrade and open it again to sign in."
+                ))
+            }
+            Event::Error(message) => self.error = Some(message),
+            // The backend turns these into their own updates; search comes
+            // later.
+            Event::Chats(_) | Event::Messages(_) | Event::SearchResults { .. } => {}
+        }
+    }
+
+    /// The open chat's messages changed: tell the list which rows did, so it
+    /// keeps the heights it measured and its place.
+    fn show_messages(&mut self, messages: Messages, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_mut().filter(|o| o.id == messages.chat_id) else {
+            return;
+        };
+        let oldest = |items: &[MessageItem]| items.first().map(|m| m.id.clone());
+        // Ask again at the top only once older messages arrived; after a
+        // failure, wait until you scroll up again.
+        if !messages.loading_older && oldest(&open.messages) != oldest(&messages.items) {
+            open.older_requested = false;
+        }
+        let first = open.messages.is_empty();
+        let (range, count) = changed(&open.messages, &messages.items);
+        let total = messages.items.len();
+        open.messages = Arc::new(messages.items);
+        open.at_start = messages.at_start;
+        open.loading_older = messages.loading_older;
+        self.scroller.update(cx, |scroller, cx| {
+            if first {
+                scroller.reset(total, cx);
+            } else if !range.is_empty() || count > 0 {
+                scroller.splice(range, count, cx);
+            }
+        });
+        self.mark_read_if_looking(cx);
+    }
+
+    /// The list scrolled: load older messages at the top, mark the chat
+    /// read at the bottom.
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        let top = self.scroller.read(cx).logical_scroll_top().item_ix;
+        if let Some(open) = &mut self.open
+            && top == 0
+            && !open.messages.is_empty()
+            && !open.at_start
+            && !open.loading_older
+            && !open.older_requested
+        {
+            open.older_requested = true;
+            let chat_id = open.id.clone();
+            self.command(Command::LoadOlder { chat_id });
+        }
+        self.mark_read_if_looking(cx);
+    }
+
+    fn on_compose(
+        &mut self,
+        _: &Entity<TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // Shift+Enter is a new line.
+            InputEvent::PressEnter { shift: false, .. } => self.send(window, cx),
+            InputEvent::Focus => self.mark_read_if_looking(cx),
+            _ => {}
+        }
+    }
+
+    fn command(&self, command: Command) {
+        if let Some(api) = &self.api {
+            api.send(command);
+        }
+    }
+
+    fn chat(&self, id: &str) -> Option<&ChatItem> {
+        self.chats.iter().find(|c| c.id == id)
+    }
+
+    /// Show a chat, with what you were writing in it.
+    fn open_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_none_or(|o| o.id != id) {
+            // Keep what you were writing in the chat you leave.
+            let text = self.compose.read(cx).value().to_string();
+            if let Some(old) = &self.open
+                && !text.trim().is_empty()
+            {
+                self.drafts.insert(old.id.clone(), text);
+            }
+            let draft = self.drafts.remove(&id).unwrap_or_default();
+            let placeholder = match self.chat(&id) {
+                Some(chat) => format!("Message {}", chat.title),
+                None => "Write a message".to_owned(),
+            };
+            self.compose.update(cx, |compose, cx| {
+                compose.set_value(draft, window, cx);
+                compose.set_placeholder(placeholder, window, cx);
+            });
+            self.open = Some(OpenChat::new(id.clone()));
+            self.scroller
+                .update(cx, |scroller, cx| scroller.reset(0, cx));
+            self.command(Command::OpenChat { chat_id: id });
+        }
+        self.compose
+            .update(cx, |compose, cx| compose.focus(window, cx));
+        self.mark_read_if_looking(cx);
+        cx.notify();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        let value = self.compose.read(cx).value().to_string();
+        let text = value.trim_end().trim_start_matches('\n');
+        if text.trim().is_empty() || self.api.is_none() {
+            return;
+        }
+        self.last_local_id += 1;
+        let chat_id = open.id.clone();
+        self.pending.push(Pending {
+            local_id: self.last_local_id,
+            chat_id: chat_id.clone(),
+            text: text.to_owned(),
+        });
+        self.command(Command::Send {
+            chat_id,
+            text: text.to_owned(),
+            local_id: self.last_local_id,
+        });
+        self.error = None;
+        self.compose
+            .update(cx, |compose, cx| compose.set_value("", window, cx));
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        cx.notify();
+    }
+
+    /// Put a message that failed to send back where it was written, above
+    /// anything written since.
+    fn restore_unsent(
+        &mut self,
+        chat_id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let join = |failed: &str, since: &str| {
+            if since.trim().is_empty() {
+                failed.to_owned()
+            } else {
+                format!("{failed}\n{since}")
+            }
+        };
+        if self.open.as_ref().is_some_and(|o| o.id == chat_id) {
+            let since = self.compose.read(cx).value().to_string();
+            let restored = join(text, &since);
+            self.compose
+                .update(cx, |compose, cx| compose.set_value(restored, window, cx));
+        } else {
+            let since = self.drafts.remove(chat_id).unwrap_or_default();
+            self.drafts.insert(chat_id.to_owned(), join(text, &since));
+        }
+    }
+
+    fn open_link(&mut self, url: String, label: String) {
+        self.command(Command::Open { url: url.clone() });
+        self.opening = Some((url, label));
+        self.error = None;
+    }
+
+    /// The chat on screen while the window has focus.
+    fn looking_at(&self) -> Option<&str> {
+        if !self.active || !matches!(self.phase, Phase::Running) {
+            return None;
+        }
+        self.open.as_ref().map(|o| o.id.as_str())
+    }
+
+    /// Mark the open chat read in Teams once you're looking at its newest
+    /// messages, and close its desktop notification.
+    fn mark_read_if_looking(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.looking_at().map(str::to_owned) else {
+            return;
+        };
+        if self.notified.remove(&id)
+            && let Some(notifier) = self.notifier.clone()
+        {
+            let chat_id = id.clone();
+            self.runtime
+                .spawn(async move { notifier.close(&chat_id).await });
+        }
+        let unread = self.chat(&id).is_some_and(|c| c.unread);
+        let at_bottom = !self.scroller.read(cx).is_scrolled_up();
+        let Some(open) = &mut self.open else { return };
+        if unread && at_bottom && !open.mark_read_sent && !open.messages.is_empty() {
+            open.mark_read_sent = true;
+            if let Some(api) = &self.api {
+                api.send(Command::MarkRead { chat_id: id });
+            }
+        }
+    }
+
+    /// "(3) comrade" while three chats have unread messages.
+    fn window_title(&self) -> String {
+        match self.chats.iter().filter(|c| c.unread).count() {
+            0 => "comrade".to_owned(),
+            n => format!("({n}) comrade"),
+        }
+    }
+}
+
+/// Of a batch of updates, every chat list but the last and every message
+/// list but the last are already out of date.
+fn latest(batch: Vec<Update>) -> impl Iterator<Item = Update> {
+    let last_chats = batch.iter().rposition(|u| matches!(u, Update::Chats(_)));
+    let last_messages = batch.iter().rposition(|u| matches!(u, Update::Messages(_)));
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(move |(i, update)| match update {
+            Update::Chats(_) => Some(*i) == last_chats,
+            Update::Messages(_) => Some(*i) == last_messages,
+            _ => true,
+        })
+        .map(|(_, update)| update)
+}
+
+/// Which rows changed from `old` to `new`: the range of old rows replaced,
+/// and how many new rows replace them.
+fn changed<T: PartialEq>(old: &[T], new: &[T]) -> (Range<usize>, usize) {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (prefix..old.len() - suffix, new.len() - prefix - suffix)
+}
+
+// ---------------------------------------------------------------- drawing
+
+impl Render for Comrade {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.window_title();
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        let body = match &self.phase {
+            Phase::Running => self.chat_view(window, cx).into_any_element(),
+            Phase::Starting(text) => notice(text, None, None),
+            Phase::SignIn { text, url } => notice(text, Some(url.clone()), None),
+            Phase::Failed(text) => notice(
+                text,
+                None,
+                Some(Box::new(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.start(window, cx)
+                }))),
+            ),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(color(colors::BACKGROUND))
+            .text_color(color(colors::TEXT))
+            .font_family(self.fonts.sans.clone())
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                this.images.update(cx, |images, _| images.retry());
+                this.command(Command::Refresh);
+            }))
+            .track_focus(&self.focus)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+impl Comrade {
+    fn chat_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(self.sidebar(cx))
+            .child(self.chat_pane(window, cx))
+    }
+
+    /// The chat list under its heading, and how things are going at its
+    /// foot.
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = match &self.sync {
+            _ if !self.chats.is_empty() => None,
+            Some(SyncStatus::Failed { .. }) => Some("No chats yet. Press Ctrl+R to try again."),
+            _ => Some("Loading chats…"),
+        };
+        let list = div()
+            .flex_1()
+            .min_h_0()
+            .when_some(empty, |list, text| {
+                list.child(
+                    div()
+                        .px(px(20.0))
+                        .whitespace_normal()
+                        .text_color(color(colors::DIM))
+                        .child(text),
+                )
+            })
+            .when(empty.is_none(), |list| {
+                list.child(
+                    uniform_list(
+                        "chats",
+                        self.chats.len(),
+                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                            range.map(|ix| this.chat_row(ix, cx)).collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full(),
+                )
+            });
+        div()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(color(colors::SIDEBAR))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(HEADER_HEIGHT))
+                    .px(px(20.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(colors::DIM))
+                    .child("Chats"),
+            )
+            .child(list)
+            .child(self.status(cx))
+    }
+
+    fn chat_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let chat = &self.chats[ix];
+        let selected = self.open.as_ref().is_some_and(|o| o.id == chat.id);
+        let small = |text: &str, rgb: Rgb| {
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(color(rgb))
+                .child(SharedString::from(text.to_owned()))
+        };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(chat.unread, |title| title.font_weight(FontWeight::SEMIBOLD))
+                    .child(chat.title.clone()),
+            )
+            .child(small(&chat.time, colors::DIM));
+        let preview = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.0))
+                    .text_color(color(colors::DIM))
+                    .child(chat.preview.clone()),
+            )
+            .when(!chat.badge.is_empty(), |line| {
+                line.child(small(&chat.badge, colors::ACCENT).font_weight(FontWeight::SEMIBOLD))
+            });
+        let id = chat.id.clone();
+        div()
+            .id(ix)
+            .w_full()
+            .px(px(8.0))
+            .py(px(1.0))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open_chat(id.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(color(colors::SELECTED)))
+                    .when(!selected, |row| {
+                        row.hover(|style| style.bg(color(colors::HOVER)))
+                    })
+                    .child(title)
+                    .child(preview),
+            )
+            .into_any_element()
+    }
+
+    fn chat_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = window;
+        let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let Some(open) = &self.open else {
+            return pane
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(colors::DIM))
+                        .child("Pick a chat on the left."),
+                )
+                .children(self.error_line(cx).map(|line| line.pb(px(12.0))));
+        };
+        let title = self
+            .chat(&open.id)
+            .map_or(SharedString::default(), |c| c.title.clone().into());
+        let header = column()
+            .flex_none()
+            .h(px(HEADER_HEIGHT))
+            .flex()
+            .items_center()
+            .text_size(px(15.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().min_w_0().truncate().child(title));
+
+        let messages = {
+            let items = open.messages.clone();
+            let fonts = self.fonts.clone();
+            let view = cx.weak_entity();
+            let images = self.images.clone();
+            MessageScroller::new("messages", self.scroller.clone(), move |ix, window, cx| {
+                match items.get(ix) {
+                    Some(item) => {
+                        let row = Row {
+                            ix,
+                            fonts: &fonts,
+                            view: &view,
+                            images: &images,
+                        };
+                        message(item, &row, window, cx)
+                    }
+                    None => div().into_any_element(),
+                }
+            })
+            .with_jump_button_label("Newest messages")
+            .with_row_style(rows_unpadded())
+            .size_full()
+        };
+        let loading = open.loading_older.then(|| {
+            div()
+                .absolute()
+                .top(px(8.0))
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .rounded_full()
+                        .bg(color(colors::SURFACE))
+                        .text_size(px(12.0))
+                        .text_color(color(colors::DIM))
+                        .child("Loading older messages…"),
+                )
+        });
+
+        let sending: Vec<AnyElement> = self
+            .pending
+            .iter()
+            .filter(|p| p.chat_id == open.id)
+            .map(|p| {
+                column()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(color(colors::DIM))
+                    .child(format!("Sending: {}", p.text.lines().next().unwrap_or("")))
+                    .into_any_element()
+            })
+            .collect();
+        let compose = column().flex_none().pt(px(8.0)).pb(px(20.0)).child(
+            Textarea::new(&self.compose)
+                .bordered(false)
+                .bg(color(colors::SURFACE))
+                .rounded(px(10.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .text_size(px(14.0)),
+        );
+
+        pane.child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(messages)
+                    .children(loading),
+            )
+            .children(sending)
+            .children(self.error_line(cx))
+            .child(compose)
+    }
+
+    /// The last thing that went wrong; clicking it dismisses it.
+    fn error_line(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let error = self.error.clone()?;
+        Some(
+            column().child(
+                div()
+                    .id("error")
+                    .pt(px(8.0))
+                    .whitespace_normal()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(color(colors::BAD))
+                    .child(error)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.error = None;
+                        cx.notify();
+                    })),
+            ),
+        )
+    }
+
+    /// Live updates, syncing and a link being opened, in a line or two at
+    /// the foot of the chat list: a dot for live updates, and colour only
+    /// for what needs you.
+    fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut dot = None;
+        let mut parts: Vec<(String, Rgb)> = Vec::new();
+        if let Some(push) = &self.push {
+            let (rgb, part) = match push {
+                PushStatus::Connecting => (colors::WARN, ("Connecting".into(), colors::DIM)),
+                PushStatus::ApproveFunnel { .. } => (
+                    colors::WARN,
+                    ("Click to approve Funnel".into(), colors::WARN),
+                ),
+                PushStatus::Live { .. } => (colors::GOOD, ("Live".into(), colors::DIM)),
+                PushStatus::Down { reason } => (
+                    colors::BAD,
+                    (format!("No live updates: {reason}"), colors::BAD),
+                ),
+                PushStatus::Sleeping => (colors::DIM, ("Sleeping".into(), colors::DIM)),
+            };
+            dot = Some(rgb);
+            parts.push(part);
+        }
+        match &self.sync {
+            Some(SyncStatus::Running { total: 0, .. }) => {
+                parts.push(("Syncing…".into(), colors::DIM))
+            }
+            Some(SyncStatus::Running { done, total }) => {
+                parts.push((format!("Syncing {done}/{total}"), colors::DIM))
+            }
+            Some(SyncStatus::Done { at, failed: 0 }) => {
+                parts.push((format!("Synced {}", clock(*at)), colors::DIM))
+            }
+            Some(SyncStatus::Done { at, failed }) => parts.push((
+                format!(
+                    "Synced {}, {failed} chat{} failed",
+                    clock(*at),
+                    if *failed == 1 { "" } else { "s" }
+                ),
+                colors::WARN,
+            )),
+            Some(SyncStatus::Failed { reason }) => {
+                parts.push((format!("Sync failed: {reason}"), colors::BAD))
+            }
+            None => {}
+        }
+        if let Some((_, what)) = &self.opening {
+            parts.push((format!("Opening {what}…"), colors::DIM));
+        }
+        // One text, so a long reason wraps.
+        let separator = " · ";
+        let mut text = String::new();
+        let mut runs = Vec::with_capacity(parts.len() * 2);
+        for (i, (part, rgb)) in parts.iter().enumerate() {
+            if i > 0 {
+                text.push_str(separator);
+                runs.push(plain_run(separator.len(), &self.fonts, colors::DIM));
+            }
+            text.push_str(part);
+            runs.push(plain_run(part.len(), &self.fonts, *rgb));
+        }
+        let approve = match &self.push {
+            Some(PushStatus::ApproveFunnel { url }) => Some(url.clone()),
+            _ => None,
+        };
+        let _ = cx;
+        div()
+            .id("status")
+            .flex_none()
+            .min_h(px(40.0))
+            // A faint edge, so a chat half scrolled away doesn't run into it.
+            .border_t_1()
+            .border_color(color(colors::HOVER))
+            .px(px(20.0))
+            .py(px(11.0))
+            .flex()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .when_some(dot, |status, rgb| {
+                status.child(
+                    div()
+                        .flex_none()
+                        .mt(px(6.0))
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(color(rgb)),
+                )
+            })
+            .when(!text.is_empty(), |status| {
+                status.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(StyledText::new(text).with_runs(runs)),
+                )
+            })
+            .when_some(approve, |status, url| {
+                status
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            })
+    }
+}
+
+/// The open chat's column: centred, at most [`COLUMN_WIDTH`] wide.
+fn column() -> gpui::Div {
+    div()
+        .w_full()
+        .max_w(px(COLUMN_WIDTH))
+        .mx_auto()
+        .px(px(COLUMN_PADDING))
+}
+
+/// Text in the window's font and `rgb`, unstyled.
+fn plain_run(len: usize, fonts: &Fonts, rgb: Rgb) -> TextRun {
+    TextRun {
+        len,
+        font: font(fonts.sans.clone()),
+        color: color(rgb),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The whole window while the core isn't running: what's happening, the
+/// sign-in address to open, or a way to try again.
+fn notice(text: &str, url: Option<String>, retry: Option<ClickHandler>) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(14.0))
+        .p(px(40.0))
+        .child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("comrade"),
+        )
+        .child(
+            div()
+                .max_w(px(640.0))
+                .text_center()
+                .whitespace_normal()
+                .child(text.to_owned()),
+        )
+        .when_some(url, |notice, url| {
+            let (open, copy) = (url.clone(), url.clone());
+            notice
+                .child(
+                    div()
+                        .max_w(px(640.0))
+                        .text_size(px(12.0))
+                        .text_color(color(colors::DIM))
+                        .child(url),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .child(button("open-url", "Open in browser", move |_, _, cx| {
+                            cx.open_url(&open)
+                        }))
+                        .child(button("copy-url", "Copy address", move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        })),
+                )
+        })
+        .when_some(retry, |notice, retry| {
+            notice.child(button("retry", "Try again", retry))
+        })
+        .into_any_element()
+}
+
+fn button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(14.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(color(colors::SURFACE))
+        .cursor_pointer()
+        .hover(|style| style.bg(color(colors::SELECTED)))
+        .child(label)
+        .on_click(on_click)
+}
+
+/// The scroller pads its rows apart and from the sides; the messages space
+/// themselves.
+fn rows_unpadded() -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.padding.left = Some(px(0.0).into());
+    style.padding.right = Some(px(0.0).into());
+    style.padding.bottom = Some(px(0.0).into());
+    style
+}
+
+/// What drawing a message row needs.
+struct Row<'a> {
+    ix: usize,
+    fonts: &'a Fonts,
+    view: &'a gpui::WeakEntity<Comrade>,
+    images: &'a Entity<Images>,
+}
+
+/// One message: a day separator, the header line, then its paragraphs.
+fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> AnyElement {
+    let small = |text: &str| {
+        div()
+            .flex_none()
+            .text_size(px(12.0))
+            .text_color(color(colors::DIM))
+            .child(SharedString::from(text.to_owned()))
+    };
+    let mut element = column().flex().flex_col();
+    if let Some(day) = &item.day {
+        element = element.child(
+            div()
+                .w_full()
+                .pt(px(24.0))
+                .pb(px(4.0))
+                .flex()
+                .justify_center()
+                .child(small(day).font_weight(FontWeight::MEDIUM)),
+        );
+    }
+    let mut body = div()
+        .w_full()
+        // A gap above each sender's run of messages.
+        .pt(px(if item.header.is_some() {
+            16.0
+        } else if item.event.is_some() {
+            10.0
+        } else {
+            2.0
+        }))
+        .flex()
+        .flex_col();
+    if let Some(event) = &item.event {
+        body = body.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8.0))
+                .text_size(px(13.0))
+                .text_color(color(colors::DIM))
+                .child(small(&event.time))
+                .child(div().child(event.text.clone())),
+        );
+        return element.child(body).into_any_element();
+    }
+    if let Some(header) = &item.header {
+        body = body.child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(header.name.clone()),
+                )
+                .when(header.app, |line| line.child(small("app")))
+                .child(small(&header.time)),
+        );
+    }
+    for (b, block) in item.blocks.iter().enumerate() {
+        body = body.child(match block {
+            Block::Text(pieces) => paragraph(row.ix, b, pieces, row.fonts, row.view),
+            Block::Image(image) => picture(row, b, image, window, cx),
+        });
+    }
+    element.child(body).into_any_element()
+}
+
+/// An image in a message, at the size Teams showed it (or its own, scaled
+/// down to fit); a box that size until it's here. Clicking opens it in the
+/// image viewer.
+fn picture(
+    row: &Row,
+    b: usize,
+    image: &comrade_core::html::InlineImage,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let scale = window.scale_factor();
+    let given = image.size.map(images::shown_size);
+    let fit = given.unwrap_or(images::MAX_SIZE);
+    let fit = ((fit.0 * scale).ceil() as u32, (fit.1 * scale).ceil() as u32);
+    let look = row
+        .images
+        .update(cx, |images, cx| images.get(&image.url, fit, cx));
+    let natural = match &look {
+        Look::Ready { natural, .. }
+        | Look::Loading {
+            natural: Some(natural),
+        } => Some(images::shown_size(*natural)),
+        _ => None,
+    };
+    let url = image.url.clone();
+    let view = row.view.clone();
+    let open = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        let _ = view.update(cx, |view, cx| {
+            view.open_link(url.clone(), "the image".into());
+            cx.notify();
+        });
+    };
+    let key = ((row.ix as u64) << 16) | b as u64;
+    let frame = div()
+        .id(ElementId::NamedInteger("image".into(), key))
+        .my(px(6.0))
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(open);
+    if let Look::Failed(why) = look {
+        return frame
+            .px(px(10.0))
+            .py(px(6.0))
+            .max_w(px(images::MAX_SIZE.0))
+            .bg(color(colors::SURFACE))
+            .text_size(px(12.0))
+            .text_color(color(colors::DIM))
+            .child(format!(
+                "Couldn't show the image ({why}). Click to open it."
+            ))
+            .into_any_element();
+    }
+    let (width, height) = given.or(natural).unwrap_or(PLACEHOLDER);
+    let frame = frame
+        .w(px(width))
+        .h(px(height))
+        .max_w_full()
+        .bg(color(colors::SURFACE));
+    match look {
+        Look::Ready { image, .. } => frame
+            // With an ID, GPUI animates GIFs: the frame shown is kept in
+            // its element state.
+            .child(
+                img(image)
+                    .id(ElementId::NamedInteger("picture".into(), key))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element(),
+        _ => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(color(colors::DIM))
+            .child("Loading image…")
+            .into_any_element(),
+    }
+}
+
+/// A paragraph is one `StyledText`, wrapped to the width, with a run per
+/// piece; links can be clicked. An empty one is a blank line.
+fn paragraph(
+    ix: usize,
+    p: usize,
+    pieces: &[Piece],
+    fonts: &Fonts,
+    view: &gpui::WeakEntity<Comrade>,
+) -> AnyElement {
+    let mut text = String::new();
+    let mut runs = Vec::with_capacity(pieces.len());
+    let mut links: Vec<(Range<usize>, String, String)> = Vec::new();
+    for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
+        let start = text.len();
+        text.push_str(&piece.text);
+        runs.push(run(piece, fonts));
+        if let Some(url) = &piece.style.link {
+            links.push((start..text.len(), url.clone(), piece.text.trim().to_owned()));
+        }
+    }
+    if text.is_empty() {
+        return div().h(px(20.0)).into_any_element();
+    }
+    let styled = StyledText::new(text).with_runs(runs);
+    if links.is_empty() {
+        return styled.into_any_element();
+    }
+    let ranges = links.iter().map(|(range, _, _)| range.clone()).collect();
+    let view = view.clone();
+    // Unique within the list, which gives its rows no IDs of their own.
+    let id = ElementId::NamedInteger("text".into(), ((ix as u64) << 16) | p as u64);
+    InteractiveText::new(id, styled)
+        .on_click(ranges, move |i, _window, cx| {
+            let (_, url, label) = links[i].clone();
+            let _ = view.update(cx, |view, cx| {
+                view.open_link(url, label);
+                cx.notify();
+            });
+        })
+        .into_any_element()
+}
+
+fn run(piece: &Piece, fonts: &Fonts) -> TextRun {
+    let style = &piece.style;
+    let mut font = font(if style.code {
+        fonts.mono.clone()
+    } else {
+        fonts.sans.clone()
+    });
+    if style.bold {
+        font.weight = FontWeight::BOLD;
+    } else if style.mention || style.mention_you {
+        font.weight = FontWeight::SEMIBOLD;
+    }
+    if style.italic {
+        font.style = FontStyle::Italic;
+    }
+    let text = if style.mention || style.mention_you || style.link.is_some() {
+        colors::ACCENT
+    } else if style.dim {
+        colors::DIM
+    } else {
+        colors::TEXT
+    };
+    let background = if style.mention_you {
+        Some(color(colors::ACCENT).opacity(0.18))
+    } else if style.code {
+        Some(color(colors::SURFACE))
+    } else {
+        None
+    };
+    TextRun {
+        len: piece.text.len(),
+        font,
+        color: color(text),
+        background_color: background,
+        underline: style.link.is_some().then_some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(color(colors::ACCENT).opacity(0.4)),
+            wavy: false,
+        }),
+        strikethrough: style.strike.then_some(StrikethroughStyle {
+            thickness: px(1.0),
+            color: None,
+        }),
+    }
+}
+
+pub fn color(Rgb(r, g, b): Rgb) -> Hsla {
+    gpui::rgb(u32::from_be_bytes([0, r, g, b])).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_rows_that_changed() {
+        let ids = |s: &str| s.chars().collect::<Vec<_>>();
+        // A new message at the end.
+        assert_eq!(changed(&ids("abc"), &ids("abcd")), (3..3, 1));
+        // Older ones above.
+        assert_eq!(changed(&ids("cd"), &ids("abcd")), (0..0, 2));
+        // One edited in the middle.
+        assert_eq!(changed(&ids("abcd"), &ids("abxd")), (2..3, 1));
+        // Nothing.
+        assert_eq!(changed(&ids("ab"), &ids("ab")), (2..2, 0));
+        // All new.
+        assert_eq!(changed(&ids("ab"), &ids("xyz")), (0..2, 3));
+        // Repeated rows don't count twice.
+        assert_eq!(changed(&ids("aa"), &ids("aaa")), (2..2, 1));
+    }
+
+    #[test]
+    fn keeps_only_the_latest_lists() {
+        let batch = vec![
+            Update::Chats(Vec::new()),
+            Update::Starting("a".into()),
+            Update::Chats(Vec::new()),
+            Update::Quit,
+        ];
+        let kinds: Vec<&str> = latest(batch)
+            .map(|u| match u {
+                Update::Chats(_) => "chats",
+                Update::Starting(_) => "starting",
+                Update::Quit => "quit",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["starting", "chats", "quit"]);
+    }
+}

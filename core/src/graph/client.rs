@@ -127,21 +127,16 @@ impl Graph {
 
     /// A file, such as an image in a message, up to `max` bytes.
     pub async fn get_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>> {
-        let too_big = || Error::Open(format!("it's larger than {} MB", max >> 20));
-        let mut response = self
+        let response = self
             .send(Method::GET, url, None::<&()>, Retry::Throttled)
             .await?;
-        if response.content_length().is_some_and(|n| n > max as u64) {
-            return Err(too_big());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > max {
-                return Err(too_big());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        read_at_most(response, max).await
+    }
+
+    /// `url` from another site, without your sign-in: at most `max` bytes.
+    pub async fn get_public_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>> {
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        read_at_most(response, max).await
     }
 
     /// Follow `@odata.nextLink` for up to `max_pages` pages.
@@ -294,6 +289,22 @@ pub(crate) fn backoff(attempt: u32, retry_after: Option<Duration>, jitter: f64) 
     let base = Duration::from_secs(1u64 << attempt.saturating_sub(1).min(16));
     base.min(MAX_BACKOFF)
         .mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// The body, unless it's larger than `max` bytes.
+async fn read_at_most(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    let too_big = || Error::Open(format!("it's larger than {} MB", max >> 20));
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > max {
+            return Err(too_big());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

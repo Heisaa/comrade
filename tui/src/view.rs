@@ -464,6 +464,11 @@ impl Ui {
             }
             Event::Push(status) => self.push = Some(status),
             Event::Sync(status) => self.sync = Some(status),
+            // The terminal doesn't show images; it never asks for them.
+            Event::ImageFetched { .. } => {}
+            Event::SignedOut(why) => {
+                self.error = Some(format!("Signed out ({why}). Quit and run `comrade login`."))
+            }
             Event::Error(message) => self.error = Some(message),
         }
     }

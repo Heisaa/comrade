@@ -39,10 +39,19 @@ pub struct RunStyle {
     /// A mention of you, or of everyone.
     pub mention_of_you: bool,
     /// An inline image, drawn as `[image]`.
-    pub image: bool,
+    pub image: Option<InlineImage>,
     pub link: Option<String>,
     /// "(github.com)" after a link.
     pub site: bool,
+}
+
+/// An `<img>` in a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    pub url: String,
+    /// Width and height in CSS pixels, as the sender's client showed it,
+    /// when the tag says.
+    pub size: Option<(u32, u32)>,
 }
 
 /// Something in a message you can open.
@@ -76,7 +85,10 @@ pub fn to_text(html: &str) -> String {
 /// are the `id`s of the `<at>` tags that mention you.
 pub fn styled_lines(html: &str, width: usize, mentions_of_you: &[i64]) -> Vec<StyledLine> {
     let prepared = prepare(html, Some(mentions_of_you));
-    let Ok(lines) = html2text::config::rich().lines_from_read(prepared.as_bytes(), width.max(8))
+    // Images without alt text still show, as `[image]`.
+    let Ok(lines) = html2text::config::rich()
+        .empty_img_mode(html2text::config::ImageRenderMode::Replace("image"))
+        .lines_from_read(prepared.as_bytes(), width.max(8))
     else {
         return to_text(html)
             .lines()
@@ -88,13 +100,20 @@ pub fn styled_lines(html: &str, width: usize, mentions_of_you: &[i64]) -> Vec<St
             })
             .collect();
     };
+    let sizes = image_sizes(html);
     let lines: Vec<StyledLine> = lines
         .iter()
         .map(|line| {
             line.tagged_strings()
                 .map(|ts| {
-                    let style = run_style(&ts.tag);
-                    let text = if style.image {
+                    let mut style = run_style(&ts.tag);
+                    if let Some(image) = &mut style.image {
+                        image.size = sizes
+                            .iter()
+                            .find(|(url, _)| *url == image.url)
+                            .map(|&(_, size)| size);
+                    }
+                    let text = if style.image.is_some() {
                         "[image]".to_owned()
                     } else {
                         ts.s.replace('\u{a0}', " ")
@@ -140,7 +159,12 @@ fn run_style(tags: &[RichAnnotation]) -> RunStyle {
             RichAnnotation::Strikeout => style.strike = true,
             RichAnnotation::Code => style.code = true,
             RichAnnotation::Preformat(_) => style.pre = true,
-            RichAnnotation::Image(_) => style.image = true,
+            RichAnnotation::Image(src) => {
+                style.image = Some(InlineImage {
+                    url: src.trim().to_owned(),
+                    size: None,
+                })
+            }
             RichAnnotation::Link(target) if target == MENTION_LINK => style.mention = true,
             RichAnnotation::Link(target) if target == MENTION_OF_YOU_LINK => {
                 style.mention = true;
@@ -338,6 +362,60 @@ pub fn targets(html: &str) -> Vec<Target> {
     }
     text(&mut out, &mut anchor, rest);
     out
+}
+
+/// The `<img>`s that say how big they are, by address. Teams writes both
+/// `width="250" height="192.08"` and `style="width:250px; height:192px"`.
+fn image_sizes(html: &str) -> Vec<(String, (u32, u32))> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let Some(end) = tag_end(rest) else {
+            break;
+        };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        let is_img = tag
+            .get(1..4)
+            .is_some_and(|name| name.eq_ignore_ascii_case("img"))
+            && tag[4..].starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>');
+        if !is_img {
+            continue;
+        }
+        let Some(src) = attribute(tag, "src") else {
+            continue;
+        };
+        let style = attribute(tag, "style").map(decode).unwrap_or_default();
+        let dimension = |name: &str| {
+            attribute(tag, name)
+                .and_then(css_pixels)
+                .or_else(|| css_property(&style, name).and_then(css_pixels))
+        };
+        if let (Some(width), Some(height)) = (dimension("width"), dimension("height")) {
+            out.push((decode(src).trim().to_owned(), (width, height)));
+        }
+    }
+    out
+}
+
+/// `value` from `name: value` in a `style` attribute.
+fn css_property<'a>(style: &'a str, name: &str) -> Option<&'a str> {
+    style.split(';').find_map(|declaration| {
+        let (property, value) = declaration.split_once(':')?;
+        property
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    })
+}
+
+/// `250`, `250px` or `192.083` as whole pixels; nothing for other units.
+fn css_pixels(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let number = value.strip_suffix("px").unwrap_or(value).trim();
+    let pixels: f32 = number.parse().ok()?;
+    (pixels.is_finite() && (1.0..=100_000.0).contains(&pixels)).then(|| pixels.round() as u32)
 }
 
 /// Bare addresses in text as links. `text` is still HTML-escaped.
@@ -586,7 +664,40 @@ mod tests {
         assert_eq!(find("link").link.as_deref(), Some("https://example.com"));
         assert!(find("x").code);
         assert!(find("fn main() {}").pre);
-        assert!(find("[image]").image);
+        assert!(find("[image]").image.is_some());
+    }
+
+    #[test]
+    fn images_keep_their_address_and_size() {
+        let html = concat!(
+            r#"<p>Look</p><p><img alt="image" src="https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/a/$value" "#,
+            r#"width="250" height="192.08333333333334" style="vertical-align:bottom; width:250px; height:192px"></p>"#,
+            r#"<p><IMG src='https://media0.giphy.com/media/x/giphy.gif?cid=1&amp;ct=g' style="max-width:90px; WIDTH: 120px;height:80px"/></p>"#,
+            r#"<p><img src="https://e.example/no-size.png" width="40%" height="20"></p>"#,
+        );
+        let images: Vec<InlineImage> = styled_lines(html, 100_000, &[])
+            .into_iter()
+            .flatten()
+            .filter_map(|run| run.style.image)
+            .collect();
+        assert_eq!(
+            images,
+            [
+                InlineImage {
+                    url: "https://graph.microsoft.com/v1.0/chats/c/messages/1/hostedContents/a/$value"
+                        .into(),
+                    size: Some((250, 192)),
+                },
+                InlineImage {
+                    url: "https://media0.giphy.com/media/x/giphy.gif?cid=1&ct=g".into(),
+                    size: Some((120, 80)),
+                },
+                InlineImage {
+                    url: "https://e.example/no-size.png".into(),
+                    size: None,
+                },
+            ]
+        );
     }
 
     #[test]

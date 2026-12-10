@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["core", "tui"]
+members = ["core", "tui", "gui"]
+# Plain `cargo build` builds the terminal client; the desktop window, with
+# its much larger dependencies, is `cargo build -p comrade-gui`.
+default-members = ["core", "tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +16,18 @@ publish = false
 comrade-core = { path = "core" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "tracing"] }
 futures-util = { version = "0.3", default-features = false }
+# GPUI as on Zed's main branch: `gpui-pre` is a weekly snapshot of it on
+# crates.io (this one of zed@344bcda, 2026-12-07), made by gpui-component's
+# authors; the `gpui` crate there is older and still draws with Blade.
+# Pinned exactly, with gpui-component built on the same snapshot, as each
+# snapshot can break the last. See prototypes/README.md for why GPUI.
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["x11", "wayland"] }
+gpui-component = "=0.13.0"
+# gpui-component's icons (Lucide), registered as the app's assets.
+gpui-kit-assets = "=0.13.0"
+# The version GPUI uses, for decoding images in messages.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 libc = "0.2"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }

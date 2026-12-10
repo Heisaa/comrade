@@ -106,12 +106,57 @@ async fn open_file(path: &Path) -> Result<()> {
     }
 }
 
-/// The image at `url`, downloaded into `dir` unless it already is.
-async fn download(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
-    let name: String = Sha256::digest(url.as_bytes())[..10]
+/// An image from a message, for showing it in the message: one on Graph,
+/// downloaded with your sign-in, or a GIF from Giphy (Teams' GIF picker),
+/// downloaded without it. Kept in `dir` like the images you open.
+pub(crate) async fn fetch_image(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
+    if graph.urls.is_hosted_content(url) {
+        download(graph, dir, url).await
+    } else if is_giphy(url) {
+        download_public(graph, dir, url).await
+    } else {
+        Err(Error::Open(
+            "comrade only shows images from Teams and Giphy in messages".into(),
+        ))
+    }
+}
+
+/// An `https` address on giphy.com or one of its subdomains.
+fn is_giphy(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host == "giphy.com" || host.ends_with(".giphy.com"))
+    })
+}
+
+/// The file name, without its extension, that the image at `url` is
+/// downloaded to.
+pub fn cache_name(url: &str) -> String {
+    Sha256::digest(url.as_bytes())[..10]
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect();
+        .collect()
+}
+
+/// The image at `url` on Graph, downloaded into `dir` unless it already is.
+async fn download(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
+    cache(dir, url, graph.get_bytes(url, MAX_IMAGE)).await
+}
+
+/// The image at `url` elsewhere, without your sign-in.
+async fn download_public(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
+    cache(dir, url, graph.get_public_bytes(url, MAX_IMAGE)).await
+}
+
+/// The image `get` downloads, saved in `dir`; or the copy already there.
+async fn cache(
+    dir: &Path,
+    url: &str,
+    get: impl std::future::Future<Output = Result<Vec<u8>>>,
+) -> Result<PathBuf> {
+    let name = cache_name(url);
     let dir = dir.to_path_buf();
     let found = {
         let (dir, name) = (dir.clone(), name.clone());
@@ -122,7 +167,7 @@ async fn download(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
     if let Some(path) = found {
         return Ok(path);
     }
-    let bytes = graph.get_bytes(url, MAX_IMAGE).await?;
+    let bytes = get.await?;
     let Some(extension) = image_extension(&bytes) else {
         return Err(Error::Open(
             "that isn't a PNG, JPEG, GIF, WebP or BMP image".into(),
@@ -137,7 +182,9 @@ async fn download(graph: &Graph, dir: &Path, url: &str) -> Result<PathBuf> {
 fn cached(dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
         let path = entry.path();
-        (path.file_stem()? == name && path.extension().is_some()).then_some(path)
+        // Not a `.partial` left by a download that was cut short.
+        let extension = path.extension()?;
+        (path.file_stem()? == name && extension != "partial").then_some(path)
     })
 }
 
@@ -314,5 +361,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(server.requests().len(), downloads);
+    }
+
+    #[test]
+    fn shows_gifs_from_giphy_only() {
+        assert!(is_giphy(
+            "https://media0.giphy.com/media/x/giphy.gif?cid=1&ct=g"
+        ));
+        assert!(is_giphy("https://giphy.com/x.gif"));
+        assert!(!is_giphy("http://media0.giphy.com/x.gif"));
+        assert!(!is_giphy("https://giphy.com.example/x.gif"));
+        assert!(!is_giphy("https://notgiphy.com/x.gif"));
     }
 }

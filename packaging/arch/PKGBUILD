@@ -5,7 +5,7 @@
 #   COMRADE_GIT=git+https://example.com/comrade.git makepkg -si
 
 pkgname=comrade-git
-pkgver=0.1.0.r13.g5612ed1
+pkgver=0.1.0.r16.ge8ce030
 pkgrel=1
 pkgdesc='Microsoft Teams chats in the terminal, on the Microsoft Graph API'
 arch=('x86_64' 'aarch64')
@@ -51,7 +51,8 @@ check() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   # --release reuses what build() compiled instead of compiling it all again.
-  cargo test --frozen --release --workspace
+  # Not the desktop window (comrade-gui) yet: it isn't packaged.
+  cargo test --frozen --release --package comrade-core --package comrade-tui
 }
 
 package() {
