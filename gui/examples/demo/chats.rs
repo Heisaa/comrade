@@ -8,7 +8,8 @@ use std::path::Path;
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::store::{
-    self, AttachmentKind, AttachmentRow, ChatRow, MemberRow, MentionRow, MessageRow, Quote,
+    self, AttachmentKind, AttachmentRow, ChatRow, Importance, MemberRow, MentionRow, MessageRow,
+    Quote, ReactionRow,
 };
 
 /// Your user ID in the demo.
@@ -120,6 +121,18 @@ pub fn fill(path: &Path) -> comrade_core::Result<String> {
         for n in (0..messages.len().saturating_sub(4)).filter(|n| n % 9 == 0) {
             let (newer, older) = messages.split_at_mut(n + 4);
             quote(&mut newer[n], &older[0]);
+        }
+        // Reactions on every fifth, and now and then an important or
+        // urgent one; the newest has both.
+        for (n, m) in messages.iter_mut().enumerate() {
+            if n % 5 == 0 {
+                m.reactions = reactions(n);
+            }
+            m.importance = match (n, n % 29) {
+                (0, _) | (_, 7) => Importance::Urgent,
+                (_, 13) => Importance::High,
+                _ => Importance::Normal,
+            };
         }
         store::upsert_messages(&mut conn, &messages)?;
         // Every seventh chat has a few unread messages; the rest are read.
@@ -242,6 +255,25 @@ fn message(
         attachments,
         event_detail: None,
         mentions,
+        importance: Default::default(),
+        reactions: Vec::new(),
+    }
+}
+
+/// Some people's reactions, yours among them now and then.
+fn reactions(n: usize) -> Vec<ReactionRow> {
+    let by = |emoji: &str, user: &str| ReactionRow {
+        emoji: emoji.into(),
+        user_id: Some(user.into()),
+    };
+    match n % 3 {
+        0 => vec![by("👍", PEOPLE[0].0), by("👍", ME), by("🎉", PEOPLE[1].0)],
+        1 => vec![by("❤️", PEOPLE[2].0)],
+        _ => vec![
+            by("😂", PEOPLE[3].0),
+            by("😂", PEOPLE[4].0),
+            by("😂", PEOPLE[1].0),
+        ],
     }
 }
 

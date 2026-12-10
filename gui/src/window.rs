@@ -8,9 +8,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use comrade_core::api::{Api, Command, Event, SyncStatus};
+use comrade_core::api::{Api, Command, Event, Reactions, SyncStatus};
 use comrade_core::notify::DesktopNotifier;
 use comrade_core::push::PushStatus;
+use comrade_core::store::Importance;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontStyle,
     FontWeight, Hsla, KeyDownEvent, ListAlignment, MouseButton, ObjectFit, ScrollStrategy,
@@ -22,6 +23,7 @@ use gpui_base::TextSelection;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_component::tooltip::Tooltip;
 
 use crate::backend::{self, Source, Update};
 use crate::images::{self, Images, Look};
@@ -1397,6 +1399,18 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
         .flex()
         .flex_col()
         .when(row.flash, |content| content.bg(color(colors::SELECTED)));
+    let label = match item.importance {
+        Importance::Normal => None,
+        Importance::High => Some("IMPORTANT!"),
+        Importance::Urgent => Some("URGENT!"),
+    }
+    .map(|label| {
+        div()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(color(colors::BAD))
+            .child(label)
+    });
     if let Some(header) = &item.header {
         content = content.child(
             div()
@@ -1409,8 +1423,11 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
                         .child(header.name.clone()),
                 )
                 .when(header.app, |line| line.child(small("app")))
-                .child(small(&header.time)),
+                .child(small(&header.time))
+                .children(label),
         );
+    } else if let Some(label) = label {
+        content = content.child(label);
     }
     if let Some(quote) = &item.quote {
         content = content.child(quote_block(quote, row));
@@ -1420,6 +1437,9 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
             Block::Text(pieces) => paragraph(row, b, pieces),
             Block::Image(image) => picture(row, b, image, window, cx),
         });
+    }
+    if !item.reactions.is_empty() {
+        content = content.child(reactions(&item.reactions, row));
     }
     let Some(reply) = &item.reply else {
         return element.child(body.child(content)).into_any_element();
@@ -1461,6 +1481,43 @@ fn message(item: &MessageItem, row: &Row, window: &mut Window, cx: &mut App) -> 
         )
     });
     element.child(body.child(content)).into_any_element()
+}
+
+/// A message's reactions, under it: each emoji with how many used it, and
+/// who on hover; yours on a wash of the accent.
+fn reactions(reactions: &[Reactions], row: &Row) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0))
+        .pt(px(4.0))
+        .pb(px(2.0))
+        .children(reactions.iter().enumerate().map(|(k, r)| {
+            let names = SharedString::from(r.names.join(", "));
+            div()
+                .id(ElementId::NamedInteger(
+                    "reaction".into(),
+                    ((row.ix as u64) << 8) | k as u64,
+                ))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(8.0))
+                .rounded_full()
+                .text_size(px(12.0))
+                .map(|pill| {
+                    if r.mine {
+                        pill.bg(color(colors::ACCENT).opacity(0.16))
+                            .text_color(color(colors::TEXT))
+                    } else {
+                        pill.bg(color(colors::SURFACE))
+                            .text_color(color(colors::DIM))
+                    }
+                })
+                .child(r.emoji.clone())
+                .child(r.names.len().to_string())
+                .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
+        }))
 }
 
 /// What a reply quotes, above its text: who and the start of what they

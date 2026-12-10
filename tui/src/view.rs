@@ -1157,11 +1157,14 @@ mod tests {
                 attachments: Vec::new(),
                 event_detail: None,
                 mentions: Vec::new(),
+                importance: Default::default(),
+                reactions: Vec::new(),
             },
             event_text: None,
             mine,
             mentions_you: Vec::new(),
             quote: None,
+            reactions: Vec::new(),
         };
         let image = "https://graph.microsoft.com/v1.0/chats/a/messages/2/hostedContents/x/$value";
         let mut newer = message(

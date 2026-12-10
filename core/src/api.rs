@@ -156,6 +156,21 @@ pub struct Message {
     pub mentions_you: Vec<i64>,
     /// The message it replies to, quoted above its text.
     pub quote: Option<Quoted>,
+    /// Its reactions, one entry per emoji, in the order they were first
+    /// used.
+    pub reactions: Vec<Reactions>,
+}
+
+/// Everyone's reactions to a message with one emoji.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reactions {
+    /// The emoji, or a custom reaction's name.
+    pub emoji: String,
+    /// Who reacted with it, in the order they did: "You" for you,
+    /// "Someone" when the cache doesn't know the name.
+    pub names: Vec<String>,
+    /// You're one of them.
+    pub mine: bool,
 }
 
 /// The message a reply quotes.
@@ -1038,6 +1053,14 @@ fn notification(
         Some(_) => format!("{sender} mentioned you"),
         None => sender.to_owned(),
     };
+    let who = if from_others
+        .iter()
+        .any(|m| m.importance == store::Importance::Urgent)
+    {
+        format!("Urgent: {who}")
+    } else {
+        who
+    };
     let group = store::chat(conn, chat_id)?.is_some_and(|c| c.chat_type != ChatType::OneOnOne);
     let summary = if group {
         format!("{who} · {}", store::chat_title(conn, chat_id, Some(me))?)
@@ -1082,13 +1105,45 @@ fn to_message(conn: &rusqlite::Connection, row: MessageRow, me: &str) -> Message
     let mine = row.sender.id() == Some(me);
     let mentions_you = row.mentions_of(me);
     let quote = quoted(conn, &row, me);
+    let reactions = reactions(conn, &row, me);
     Message {
         row,
         event_text,
         mine,
         mentions_you,
         quote,
+        reactions,
     }
+}
+
+/// A message's reactions by emoji, with who made them: Graph often leaves
+/// out their names, so they come from the cache.
+fn reactions(conn: &rusqlite::Connection, row: &MessageRow, me: &str) -> Vec<Reactions> {
+    let mut out: Vec<Reactions> = Vec::new();
+    for reaction in &row.reactions {
+        let mine = reaction.user_id.as_deref() == Some(me);
+        let name = if mine {
+            "You".to_owned()
+        } else {
+            reaction
+                .user_id
+                .as_deref()
+                .and_then(|id| store::user_name(conn, id).ok().flatten())
+                .unwrap_or_else(|| "Someone".to_owned())
+        };
+        match out.iter_mut().find(|r| r.emoji == reaction.emoji) {
+            Some(same) => {
+                same.names.push(name);
+                same.mine |= mine;
+            }
+            None => out.push(Reactions {
+                emoji: reaction.emoji.clone(),
+                names: vec![name],
+                mine,
+            }),
+        }
+    }
+    out
 }
 
 /// What a reply quotes: as Teams keeps it with the reply or, in a reply
@@ -1651,6 +1706,8 @@ mod tests {
             attachments: Vec::new(),
             event_detail: None,
             mentions: Vec::new(),
+            importance: Default::default(),
+            reactions: Vec::new(),
         };
         let quote = store::AttachmentRow {
             kind: store::AttachmentKind::Quote,
@@ -1725,6 +1782,8 @@ mod tests {
             body_html: String::new(),
             body_text: text.into(),
             attachments: Vec::new(),
+            importance: Default::default(),
+            reactions: Vec::new(),
             event_detail: None,
             mentions: Vec::new(),
         };
@@ -1761,6 +1820,70 @@ mod tests {
         let new = [mention, row("2", "u2", "Robin Kline", "+1")];
         let n = notification(&c, ONE, &new, ME).unwrap().unwrap();
         assert_eq!(n.summary, "Adele Vance mentioned you");
+        // Urgent says so first.
+        let mut urgent = row("1", "u2", "Robin Kline", "the build is down");
+        urgent.importance = store::Importance::Urgent;
+        let n = notification(&c, ONE, &[urgent], ME).unwrap().unwrap();
+        assert_eq!(n.summary, "Urgent: Robin Kline");
+    }
+
+    #[test]
+    fn reactions_by_emoji_with_names() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        store::prepare(&mut c).unwrap();
+        let member = |id: &str, name: &str| store::MemberRow {
+            user_id: id.into(),
+            display_name: Some(name.into()),
+            email: None,
+        };
+        store::set_members(
+            &mut c,
+            ONE,
+            &[member("u2", "Robin Kline"), member(ME, "Megan Bowen")],
+        )
+        .unwrap();
+        let reaction = |emoji: &str, user: Option<&str>| store::ReactionRow {
+            emoji: emoji.into(),
+            user_id: user.map(str::to_owned),
+        };
+        let row = MessageRow {
+            chat_id: ONE.into(),
+            id: "1".into(),
+            message_type: "message".into(),
+            sender: crate::graph::models::Sender::User {
+                id: Some("u2".into()),
+                name: Some("Robin Kline".into()),
+            },
+            created_at: 1,
+            modified_at: 1,
+            edited_at: None,
+            deleted_at: None,
+            reply_to_id: None,
+            body_html: "<p>ship it?</p>".into(),
+            body_text: "ship it?".into(),
+            attachments: Vec::new(),
+            event_detail: None,
+            mentions: Vec::new(),
+            importance: Default::default(),
+            reactions: vec![
+                reaction("👍", Some("u2")),
+                reaction("🎉", Some("u9")),
+                reaction("👍", Some(ME)),
+                reaction("🎉", None),
+            ],
+        };
+        let summary = |emoji: &str, names: &[&str], mine| Reactions {
+            emoji: emoji.into(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            mine,
+        };
+        assert_eq!(
+            to_message(&c, row, ME).reactions,
+            [
+                summary("👍", &["Robin Kline", "You"], true),
+                summary("🎉", &["Someone", "Someone"], false),
+            ]
+        );
     }
 
     #[tokio::test]

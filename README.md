@@ -79,6 +79,12 @@ window (M5) is in progress: see [Desktop window](#desktop-window).
    clients do, and `u` marks it unread again: its newest message from someone
    else counts as new, in Teams as well.
 
+   Messages show what they quote (on a line above, when they're replies),
+   their reactions underneath ("👍 2  🎉 1", yours in the accent colour), and
+   a red IMPORTANT! or URGENT! when the sender marked them so; an urgent
+   message's notification starts with "Urgent:". comrade can't react or send
+   either mark yet.
+
    `/` searches the messages comrade has cached: those from its first run
    on, and older ones you have scrolled back to. Every word matches as a
    prefix, and results come newest first. ↑↓ choose a result, Enter shows it
@@ -130,6 +136,10 @@ quoted above the compose box until you send, and × or Esc drops it. A reply
 shows what it quotes above its text, as in Teams; click the quote to go to the
 message, if it's loaded. The terminal shows quotes too, on a line above the
 reply, but can't reply with one yet.
+
+Reactions sit under their message, each emoji with how many used it; point
+at one to see who. Yours are on a light wash of the accent colour. Messages
+the sender marked important or urgent say so in red next to their time.
 
 Select message text with the mouse (drag, or double-click a word,
 triple-click a paragraph), across messages too, and copy it with Ctrl+C;

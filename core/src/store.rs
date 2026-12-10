@@ -83,8 +83,19 @@ const SCHEMA_V2: &str = "ALTER TABLE messages ADD COLUMN edited_at INTEGER;";
 /// Who each `<at>` in a message mentions: a JSON array of [`MentionRow`].
 const SCHEMA_V3: &str = "ALTER TABLE messages ADD COLUMN mentions TEXT;";
 
+/// Each message's importance (`high` or `urgent`; NULL when normal) and
+/// reactions (a JSON array of [`ReactionRow`]). Chats already cached fetch
+/// their newest messages once more to fill these in (and the quotes in
+/// replies), as only changes are fetched after the first time.
+const SCHEMA_V4: &str = "
+ALTER TABLE messages ADD COLUMN importance TEXT;
+ALTER TABLE messages ADD COLUMN reactions TEXT;
+ALTER TABLE chats ADD COLUMN refetch_newest INTEGER NOT NULL DEFAULT 0;
+UPDATE chats SET refetch_newest = 1 WHERE msg_cursor IS NOT NULL;
+";
+
 /// Schema migrations; `PRAGMA user_version` is the number applied.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -336,6 +347,77 @@ pub struct MessageRow {
     pub event_detail: Option<String>,
     /// Who the body's `<at>` tags mention.
     pub mentions: Vec<MentionRow>,
+    pub importance: Importance,
+    /// In the order they were made.
+    pub reactions: Vec<ReactionRow>,
+}
+
+/// How the sender marked a message: Teams shows "IMPORTANT!" or "URGENT!"
+/// over it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Importance {
+    #[default]
+    Normal,
+    /// Teams' "Important".
+    High,
+    Urgent,
+}
+
+impl Importance {
+    fn from_graph(importance: Option<&str>) -> Self {
+        match importance.map(str::to_ascii_lowercase).as_deref() {
+            Some("high") => Self::High,
+            Some("urgent") => Self::Urgent,
+            _ => Self::Normal,
+        }
+    }
+
+    fn to_sql(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::High => Some("high"),
+            Self::Urgent => Some("urgent"),
+        }
+    }
+
+    fn from_sql(text: Option<&str>) -> Self {
+        Self::from_graph(text)
+    }
+}
+
+/// One person's reaction to a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionRow {
+    /// The emoji, or a custom reaction's name.
+    pub emoji: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+impl ReactionRow {
+    fn from_graph(r: &crate::graph::models::Reaction) -> Self {
+        let emoji = match r.reaction_type.as_str() {
+            "like" => "👍".to_owned(),
+            "heart" => "❤️".to_owned(),
+            "laugh" => "😆".to_owned(),
+            "surprised" => "😮".to_owned(),
+            "sad" => "😢".to_owned(),
+            "angry" => "😡".to_owned(),
+            "custom" => r
+                .display_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "custom".to_owned()),
+            emoji => emoji.to_owned(),
+        };
+        Self {
+            emoji,
+            user_id: Sender::from_identity_set(r.user.as_ref())
+                .id()
+                .map(str::to_owned),
+        }
+    }
 }
 
 /// One `<at id="…">` in a message body and who it mentions.
@@ -392,6 +474,11 @@ impl MessageRow {
                 .filter_map(MentionRow::from_graph)
                 .collect()
         };
+        let reactions = if deleted_at.is_some() {
+            Vec::new()
+        } else {
+            m.reactions.iter().map(ReactionRow::from_graph).collect()
+        };
         let (body_html, body_text, attachments) = if deleted_at.is_some() {
             (String::new(), String::new(), Vec::new())
         } else {
@@ -439,6 +526,8 @@ impl MessageRow {
                 .filter(|v| !v.is_null())
                 .map(|v| v.to_string()),
             mentions,
+            importance: Importance::from_graph(m.importance.as_deref()),
+            reactions,
         })
     }
 
@@ -452,6 +541,8 @@ impl MessageRow {
         };
         let attachments: Option<String> = r.get("attachments")?;
         let mentions: Option<String> = r.get("mentions")?;
+        let importance: Option<String> = r.get("importance")?;
+        let reactions: Option<String> = r.get("reactions")?;
         Ok(Self {
             chat_id: r.get("chat_id")?,
             id: r.get("id")?,
@@ -469,6 +560,10 @@ impl MessageRow {
                 .unwrap_or_default(),
             event_detail: r.get("event_detail")?,
             mentions: mentions
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+            importance: Importance::from_sql(importance.as_deref()),
+            reactions: reactions
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
         })
@@ -595,6 +690,28 @@ pub fn chat_exists(conn: &Connection, chat_id: &str) -> Result<bool> {
 }
 
 /// The highest `lastModifiedDateTime` stored for a chat.
+/// The chat's newest messages should be fetched again, once: cached before
+/// comrade kept all it does now.
+pub fn refetch_newest(conn: &Connection, chat_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT refetch_newest FROM chats WHERE id = ?1",
+            [chat_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|flag| flag != 0))
+}
+
+/// The chat's newest messages were fetched again.
+pub fn refetched_newest(conn: &Connection, chat_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE chats SET refetch_newest = 0 WHERE id = ?1",
+        [chat_id],
+    )?;
+    Ok(())
+}
+
 pub fn chat_cursor(conn: &Connection, chat_id: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
@@ -652,8 +769,9 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
             "INSERT INTO messages (chat_id, id, message_type, from_kind, from_id, from_name,
                                    created_at, modified_at, deleted_at, reply_to_id,
                                    body_html, body_text, attachments, event_detail, edited_at,
-                                   mentions)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                                   mentions, importance, reactions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18)
              ON CONFLICT (chat_id, id) DO UPDATE SET
                message_type = excluded.message_type,
                from_kind = excluded.from_kind,
@@ -668,7 +786,9 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                attachments = excluded.attachments,
                event_detail = excluded.event_detail,
                edited_at = excluded.edited_at,
-               mentions = excluded.mentions
+               mentions = excluded.mentions,
+               importance = excluded.importance,
+               reactions = excluded.reactions
              WHERE excluded.modified_at >= messages.modified_at",
         )?;
         let mut cursor = tx.prepare_cached(
@@ -682,6 +802,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                 .then(|| serde_json::to_string(&m.attachments).expect("attachments serialize"));
             let mentions = (!m.mentions.is_empty())
                 .then(|| serde_json::to_string(&m.mentions).expect("mentions serialize"));
+            let reactions = (!m.reactions.is_empty())
+                .then(|| serde_json::to_string(&m.reactions).expect("reactions serialize"));
             upsert.execute(params![
                 m.chat_id,
                 m.id,
@@ -699,6 +821,8 @@ pub fn upsert_messages(conn: &mut Connection, messages: &[MessageRow]) -> Result
                 m.event_detail,
                 m.edited_at,
                 mentions,
+                m.importance.to_sql(),
+                reactions,
             ])?;
             cursor.execute(params![m.chat_id, m.modified_at, m.created_at])?;
         }
@@ -1066,6 +1190,8 @@ mod tests {
             attachments: Vec::new(),
             event_detail: None,
             mentions: Vec::new(),
+            importance: Default::default(),
+            reactions: Vec::new(),
         }
     }
 
@@ -1101,6 +1227,25 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn upgrading_fetches_cached_chats_once_more() {
+        let mut c = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..3] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", 3).unwrap();
+        c.execute_batch(
+            "INSERT INTO chats (id, chat_type, msg_cursor) VALUES ('fetched', 'group', 5);
+             INSERT INTO chats (id, chat_type) VALUES ('never', 'group');",
+        )
+        .unwrap();
+        prepare(&mut c).unwrap();
+        assert!(refetch_newest(&c, "fetched").unwrap());
+        assert!(!refetch_newest(&c, "never").unwrap());
+        refetched_newest(&c, "fetched").unwrap();
+        assert!(!refetch_newest(&c, "fetched").unwrap());
     }
 
     #[test]
@@ -1157,6 +1302,32 @@ mod tests {
             rows[4].body_text,
             "Quarterly numbers attached. a < b & c\n[file: report.pdf]"
         );
+
+        // Importance, and reactions: old clients' names as emoji, custom
+        // ones by their name.
+        assert_eq!(first.importance, Importance::Normal);
+        assert_eq!(rows[4].importance, Importance::High);
+        let reactions: Vec<(&str, Option<&str>)> = first
+            .reactions
+            .iter()
+            .map(|r| (r.emoji.as_str(), r.user_id.as_deref()))
+            .collect();
+        let (megan, robin) = (
+            Some("48d31887-5fad-4d73-a9f5-3c356e68a038"),
+            Some("8b081ef6-4792-4def-b2c9-c363a1bf41d5"),
+        );
+        assert_eq!(
+            reactions,
+            [("👍", megan), ("😂", robin), ("Party parrot", megan)]
+        );
+
+        // Both kept in the cache.
+        let mut c = conn();
+        upsert_messages(&mut c, &rows).unwrap();
+        let read = messages_before(&c, "19:c@thread.v2", None, 10).unwrap();
+        let by_id = |id: &str| read.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(by_id(&first.id).reactions, first.reactions);
+        assert_eq!(by_id(&rows[4].id).importance, Importance::High);
     }
 
     #[test]

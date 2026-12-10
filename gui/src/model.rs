@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use comrade_core::api::{ChatMessages, Message};
+use comrade_core::api::{ChatMessages, Message, Reactions};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html;
 use comrade_core::open::web_url;
-use comrade_core::store::{self, AttachmentKind, ChatSummary};
+use comrade_core::store::{self, AttachmentKind, ChatSummary, Importance};
 use time::{Date, OffsetDateTime, UtcOffset};
 
 /// Messages from the same person this close together share one header.
@@ -149,6 +149,10 @@ pub struct MessageItem {
     /// How a reply to it quotes it; `None` for what you can't reply to
     /// (system events, deleted messages).
     pub reply: Option<Quote>,
+    /// Marked important or urgent.
+    pub importance: Importance,
+    /// One entry per emoji.
+    pub reactions: Vec<Reactions>,
 }
 
 /// A quoted message: what a reply quotes, or what replying would.
@@ -266,6 +270,8 @@ fn message_items(
                 blocks: Arc::default(),
                 quote: None,
                 reply: None,
+                importance: Importance::Normal,
+                reactions: Vec::new(),
             });
             previous = Some(m);
             continue;
@@ -319,6 +325,12 @@ fn message_items(
             blocks: text(m),
             quote,
             reply,
+            importance: if row.deleted_at.is_none() {
+                row.importance
+            } else {
+                Importance::Normal
+            },
+            reactions: m.reactions.clone(),
         });
         previous = Some(m);
     }
@@ -507,11 +519,14 @@ mod tests {
                 attachments: Vec::new(),
                 event_detail: None,
                 mentions: Vec::new(),
+                importance: Default::default(),
+                reactions: Vec::new(),
             },
             event_text: None,
             mine: false,
             mentions_you: Vec::new(),
             quote: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -606,6 +621,7 @@ mod tests {
         });
         let mut deleted = message("3", robin(), 2, "");
         deleted.row.deleted_at = Some(3);
+        deleted.row.importance = Importance::Urgent;
         let mut event = message("4", Sender::System, 3, "");
         event.event_text = Some("Robin added Megan".into());
         let items = items(&[original, reply, deleted, event]);
@@ -622,6 +638,8 @@ mod tests {
         assert_eq!(items[1].quote, Some(quote("1", "You", "the plan")));
         assert_eq!(text(&items[1]), ["yes"]);
         assert_eq!((&items[2].reply, &items[3].reply), (&None, &None));
+        // A deleted message isn't urgent any more.
+        assert_eq!(items[2].importance, Importance::Normal);
     }
 
     #[test]

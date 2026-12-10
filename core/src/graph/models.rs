@@ -124,6 +124,10 @@ pub struct ChatMessage {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub mentions: Vec<Mention>,
+    /// `normal`, `high` (Teams' "Important") or `urgent`.
+    pub importance: Option<String>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
     /// What a system event did (members added, chat renamed, call ended).
     /// Kept as raw JSON; there are many event types.
     pub event_detail: Option<serde_json::Value>,
@@ -240,6 +244,19 @@ pub struct Attachment {
     /// A quote's JSON, in a string: the quoted message's id, sender and
     /// text in short. Cards keep theirs here too.
     pub content: Option<serde_json::Value>,
+}
+
+/// Someone's reaction to a message.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reaction {
+    /// An emoji; `like`, `heart`, `laugh`, `surprised`, `sad` or `angry`
+    /// from older clients; `custom` for one of an organization's own.
+    pub reaction_type: String,
+    /// The reaction's name, which a custom one needs.
+    pub display_name: Option<String>,
+    /// Who reacted; Graph often leaves out their name.
+    pub user: Option<IdentitySet>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

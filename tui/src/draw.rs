@@ -3,13 +3,13 @@
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU16;
 
-use comrade_core::api::{Message, Quoted, SearchResult, SyncStatus};
+use comrade_core::api::{Message, Quoted, Reactions, SearchResult, SyncStatus};
 use comrade_core::graph::models::{ChatType, Sender};
 use comrade_core::html::{self, RunStyle};
 use comrade_core::open::web_url;
 use comrade_core::push::PushStatus;
 use comrade_core::store::{
-    AttachmentKind, ChatSummary, HIGHLIGHT_END, HIGHLIGHT_START, MessageRow,
+    AttachmentKind, ChatSummary, HIGHLIGHT_END, HIGHLIGHT_START, Importance, MessageRow,
 };
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
@@ -738,10 +738,21 @@ pub fn render_messages(
             lines.push(Line::from(header));
         }
 
-        if row.deleted_at.is_none()
-            && let Some(quote) = &m.quote
-        {
-            lines.push(quote_line(quote, body_width));
+        if row.deleted_at.is_none() {
+            let label = match row.importance {
+                Importance::Normal => None,
+                Importance::High => Some("IMPORTANT!"),
+                Importance::Urgent => Some("URGENT!"),
+            };
+            if let Some(label) = label {
+                lines.push(Line::from(vec![
+                    indent(),
+                    Span::styled(label, Style::new().bold().fg(Color::Red)),
+                ]));
+            }
+            if let Some(quote) = &m.quote {
+                lines.push(quote_line(quote, body_width));
+            }
         }
         let start = lines.len();
         if row.deleted_at.is_some() {
@@ -802,11 +813,34 @@ pub fn render_messages(
                 last.spans
                     .push(Span::styled(" (edited)", Style::new().dim()));
             }
+            if !m.reactions.is_empty() {
+                lines.push(reaction_line(&m.reactions));
+            }
         }
         finish(&mut lines, row, first);
         prev = Some(m);
     }
     (lines, starts, links)
+}
+
+/// A message's reactions, under it: "👍 2  🎉 1", yours in the accent.
+fn reaction_line(reactions: &[Reactions]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+    for (i, r) in reactions.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let style = if r.mine {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new().dim()
+        };
+        spans.push(Span::styled(
+            format!("{} {}", r.emoji, r.names.len()),
+            style,
+        ));
+    }
+    Line::from(spans)
 }
 
 /// What a reply quotes, on one line above it: "│ Robin Kline  the plan…".
@@ -1288,11 +1322,14 @@ mod tests {
                 attachments: Vec::new(),
                 event_detail: None,
                 mentions: Vec::new(),
+                importance: Default::default(),
+                reactions: Vec::new(),
             },
             event_text: Some("Robin added Megan".into()),
             mine: false,
             mentions_you: Vec::new(),
             quote: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -1801,6 +1838,32 @@ mod tests {
         m.quote.as_mut().unwrap().mine = true;
         let lines = text(&render_messages(&[m], 40, None).0);
         assert!(lines[2].starts_with("       │ You  Shall"), "{lines:?}");
+    }
+
+    #[test]
+    fn urgent_and_reactions() {
+        let mut m = message("1", robin(), 0, "<p>the build is down</p>");
+        m.row.importance = Importance::Urgent;
+        let reactions = |emoji: &str, names: &[&str], mine| Reactions {
+            emoji: emoji.into(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            mine,
+        };
+        m.reactions = vec![
+            reactions("👀", &["Megan Bowen", "You"], true),
+            reactions("👍", &["Adele Vance"], false),
+        ];
+        let (lines, _, _) = render_messages(&[m], 40, None);
+        assert_eq!(
+            text(&lines)[2..],
+            [
+                "       URGENT!",
+                "       the build is down",
+                "       👀 2  👍 1"
+            ]
+        );
+        let yours = lines[4].spans.iter().find(|s| s.content == "👀 2").unwrap();
+        assert_eq!(yours.style.fg, Some(ACCENT));
     }
 
     #[test]

@@ -55,7 +55,29 @@
           }
         }
       ],
-      "reactions": [],
+      "reactions": [
+        {
+          "reactionType": "like",
+          "displayName": null,
+          "reactionContentUrl": null,
+          "createdDateTime": "2021-03-01T17:06:00Z",
+          "user": { "application": null, "device": null, "user": { "id": "48d31887-5fad-4d73-a9f5-3c356e68a038", "displayName": null, "userIdentityType": "aadUser" } }
+        },
+        {
+          "reactionType": "😂",
+          "displayName": "Laugh",
+          "reactionContentUrl": null,
+          "createdDateTime": "2021-03-01T17:07:00Z",
+          "user": { "application": null, "device": null, "user": { "id": "8b081ef6-4792-4def-b2c9-c363a1bf41d5", "displayName": null, "userIdentityType": "aadUser" } }
+        },
+        {
+          "reactionType": "custom",
+          "displayName": "Party parrot",
+          "reactionContentUrl": "https://graph.microsoft.com/beta/chats/19:561082c0f3f847a58069deb8eb300807@thread.v2/messages/1614618259349/hostedContents/a/$value",
+          "createdDateTime": "2021-03-01T17:08:00Z",
+          "user": { "application": null, "device": null, "user": { "id": "48d31887-5fad-4d73-a9f5-3c356e68a038", "displayName": null, "userIdentityType": "aadUser" } }
+        }
+      ],
       "messageHistory": []
     },
     {
@@ -129,6 +151,7 @@
       "id": "1614560000000",
       "replyToId": null,
       "messageType": "message",
+      "importance": "high",
       "createdDateTime": "2021-03-01T00:53:20Z",
       "lastModifiedDateTime": "2021-03-01T00:53:20Z",
       "deletedDateTime": null,

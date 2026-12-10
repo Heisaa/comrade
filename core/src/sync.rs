@@ -86,11 +86,12 @@ pub async fn fetch_chat_changes(
     chat_id: &str,
 ) -> Result<ChatChanges> {
     let id = chat_id.to_owned();
-    let (known, cursor, has_members) = store
+    let (known, cursor, refetch, has_members) = store
         .call(move |c| {
             Ok((
                 store::chat_exists(c, &id)?,
                 store::chat_cursor(c, &id)?,
+                store::refetch_newest(c, &id)?,
                 !store::members(c, &id)?.is_empty(),
             ))
         })
@@ -115,7 +116,7 @@ pub async fn fetch_chat_changes(
     }
     // One millisecond of overlap, in case two edits share the cursor's
     // millisecond; storing a message twice is harmless.
-    let messages = match cursor {
+    let mut messages = match cursor {
         Some(cursor) => {
             graph
                 .messages_modified_since(chat_id, cursor - 1, MAX_PAGES)
@@ -123,11 +124,18 @@ pub async fn fetch_chat_changes(
         }
         None => graph.messages_newest(chat_id).await?.value,
     };
+    // Once after comrade starts keeping more of each message: the newest
+    // ones again, to fill that in. Unchanged, they're stored but aren't
+    // changes.
+    if refetch && cursor.is_some() {
+        messages.extend(graph.messages_newest(chat_id).await?.value);
+    }
     let mut rows = messages
         .iter()
         .map(|m| MessageRow::from_graph(chat_id, m))
         .collect::<Result<Vec<_>>>()?;
     rows.sort_by_key(|r| (r.created_at, r.id.clone()));
+    rows.dedup_by(|a, b| a.id == b.id);
     let changed: Vec<MessageRow> = rows
         .iter()
         .filter(|r| cursor.is_none_or(|c| r.modified_at > c))
@@ -142,8 +150,15 @@ pub async fn fetch_chat_changes(
         .filter(|r| r.created_at > new_after)
         .cloned()
         .collect();
+    let id = chat_id.to_owned();
     store
-        .call(move |c| store::upsert_messages(c, &rows))
+        .call(move |c| {
+            store::upsert_messages(c, &rows)?;
+            if refetch {
+                store::refetched_newest(c, &id)?;
+            }
+            Ok(())
+        })
         .await?;
     Ok(ChatChanges { changed, new })
 }
@@ -294,6 +309,8 @@ mod tests {
                     r#"{"value":[{"id":"1614620000000","messageType":"message","createdDateTime":"2021-03-01T17:33:20Z","lastModifiedDateTime":"2021-03-01T17:33:20Z","from":{"user":{"id":"u2","displayName":"Robin Kline"}},"body":{"contentType":"html","content":"<p>new one</p>"}},
                                   {"id":"1614618259349","messageType":"message","createdDateTime":"2021-03-01T17:04:19.349Z","lastModifiedDateTime":"2021-03-01T17:05:02Z","from":{"user":{"id":"u2","displayName":"Robin Kline"}},"body":{"contentType":"html","content":"<p>unchanged</p>"}}]}"#,
                 )
+            } else if path.contains("lastModifiedDateTime gt 2021-03-01T17:33:19.999Z") {
+                Reply::json(200, r#"{"value":[]}"#)
             } else if path.starts_with(&format!("/v1.0/chats/{CHAT}/messages?$top=50&$orderby=createdDateTime desc")) {
                 Reply::json(200, &messages)
             } else {
@@ -342,5 +359,40 @@ mod tests {
             .filter(|r| r.path.contains("/members"))
             .count();
         assert_eq!(chat_requests, 1, "members fetched once");
+
+        // Cached before comrade kept reactions: the newest messages once
+        // more, stored though they haven't changed.
+        store
+            .call(|c| {
+                c.execute("UPDATE chats SET refetch_newest = 1", [])?;
+                c.execute("UPDATE messages SET reactions = NULL", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let newest = |server: &TestServer| {
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.path.contains("orderby=createdDateTime%20desc"))
+                .count()
+        };
+        let before = newest(&server);
+        let third = fetch_chat_changes(&graph, &store, CHAT).await.unwrap();
+        assert!(
+            third.new.is_empty() && third.changed.is_empty(),
+            "{third:?}"
+        );
+        assert_eq!(newest(&server), before + 1);
+        let (refetch, reactions) = store
+            .call(|c| {
+                let reactions = store::message(c, CHAT, "1614618259349")?.unwrap().reactions;
+                Ok((store::refetch_newest(c, CHAT)?, reactions.len()))
+            })
+            .await
+            .unwrap();
+        assert_eq!((refetch, reactions), (false, 3));
+        fetch_chat_changes(&graph, &store, CHAT).await.unwrap();
+        assert_eq!(newest(&server), before + 1, "only once");
     }
 }
