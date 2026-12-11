@@ -289,7 +289,8 @@ cd packaging/arch
 makepkg -si
 ```
 
-It installs `/usr/bin/comrade`, with this README in `/usr/share/doc/comrade/`.
+It installs `/usr/bin/comrade`, with this README in `/usr/share/doc/comrade/`
+and the licenses in `/usr/share/licenses/comrade-git/`.
 Run `makepkg -si` again after new commits to update. Then set comrade up as
 in [Try it](#try-it), and Tailscale as in [Live updates](#live-updates).
 Optional packages: `tailscale` for live updates, a Secret Service such as
@@ -436,3 +437,12 @@ presence, or if your tenant refuses the permission, set
 cargo test --workspace
 cargo test -p comrade-core -- --ignored keyring   # needs a Secret Service
 ```
+
+## License
+
+comrade is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in comrade by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
