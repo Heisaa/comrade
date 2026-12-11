@@ -7,7 +7,7 @@
 
 pkgbase=comrade-git
 pkgname=('comrade-git' 'comrade-gui-git')
-pkgver=0.1.0.r35.ga6d3e41
+pkgver=0.1.0.r36.g036ad21
 pkgrel=1
 pkgdesc='Microsoft Teams chats, on the Microsoft Graph API'
 arch=('x86_64' 'aarch64')
