@@ -1,27 +1,23 @@
-# comrade, built from git.
+# comrade, built from git: the terminal (comrade-git) and the desktop window
+# (comrade-gui-git), from the same commit, as both read the same cache.
 #
 # Builds the commit checked out in the repository this file is in (until
 # there is a public one). To build from somewhere else:
 #   COMRADE_GIT=git+https://example.com/comrade.git makepkg -si
 
-pkgname=comrade-git
-pkgver=0.1.0.r16.ge8ce030
+pkgbase=comrade-git
+pkgname=('comrade-git' 'comrade-gui-git')
+pkgver=0.1.0.r35.ga6d3e41
 pkgrel=1
-pkgdesc='Microsoft Teams chats in the terminal, on the Microsoft Graph API'
+pkgdesc='Microsoft Teams chats, on the Microsoft Graph API'
 arch=('x86_64' 'aarch64')
 license=('MIT OR Apache-2.0')
-depends=('gcc-libs' 'glibc')
-makedepends=('cargo' 'git')
-optdepends=(
-  'tailscale: live updates through Tailscale Funnel'
-  'org.freedesktop.secrets: keep the sign-in in a keyring (GNOME Keyring, KeePassXC, KWallet) rather than a file'
-  'notification-daemon: desktop notifications for new messages'
-  'xdg-utils: open the browser to sign in, and images from messages'
-  'wl-clipboard: copy selected text, and paste images into messages, on Wayland'
-  'xclip: copy selected text, and paste images into messages, on X'
+# The window needs Rust 1.100 or newer (gpui-pre's rust-version).
+makedepends=(
+  'cargo' 'git'
+  # The window's system libraries, linked when it's built.
+  'fontconfig' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
 )
-provides=('comrade')
-conflicts=('comrade')
 # !lto: makepkg's LTO puts GCC bytecode into the bundled SQLite and aws-lc
 # objects, which rust-lld can't link. !debug: no comrade-git-debug package.
 options=('!lto' '!debug')
@@ -45,7 +41,7 @@ build() {
   cd comrade
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release --package comrade-tui
+  cargo build --frozen --release --package comrade-tui --package comrade-gui
 }
 
 check() {
@@ -53,13 +49,52 @@ check() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   # --release reuses what build() compiled instead of compiling it all again.
-  # Not the desktop window (comrade-gui) yet: it isn't packaged.
-  cargo test --frozen --release --package comrade-core --package comrade-tui
+  cargo test --frozen --release \
+    --package comrade-core --package comrade-tui --package comrade-gui
 }
 
-package() {
+# The optional packages both frontends use.
+_optdepends=(
+  'tailscale: live updates through Tailscale Funnel'
+  'org.freedesktop.secrets: keep the sign-in in a keyring (GNOME Keyring, KeePassXC, KWallet) rather than a file'
+  'notification-daemon: desktop notifications for new messages'
+  'xdg-utils: open the browser to sign in, and images from messages'
+  'wl-clipboard: copy selected text, and paste images into messages, on Wayland'
+  'xclip: copy selected text, and paste images into messages, on X'
+)
+
+package_comrade-git() {
+  pkgdesc='Microsoft Teams chats in the terminal, on the Microsoft Graph API'
+  depends=('gcc-libs' 'glibc')
+  optdepends=("${_optdepends[@]}")
+  provides=('comrade')
+  conflicts=('comrade')
+
   cd comrade
   install -Dm755 target/release/comrade -t "$pkgdir/usr/bin/"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/comrade/"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}
+
+package_comrade-gui-git() {
+  pkgdesc='Microsoft Teams chats in a desktop window, on the Microsoft Graph API'
+  # The setup (comrade init) and sign-in come from the terminal's package,
+  # and the two must share a commit: they read the same cache.
+  # The window draws with Vulkan (vulkan-driver: vulkan-radeon, vulkan-intel,
+  # nvidia-utils, ...), on X11 or Wayland; gpui-component expects DejaVu.
+  depends=(
+    "comrade-git=$pkgver-$pkgrel"
+    'gcc-libs' 'glibc'
+    'fontconfig' 'freetype2' 'ttf-dejavu'
+    'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland'
+    'vulkan-icd-loader' 'vulkan-driver'
+  )
+  optdepends=("${_optdepends[@]}")
+  provides=('comrade-gui')
+  conflicts=('comrade-gui')
+
+  cd comrade
+  install -Dm755 target/release/comrade-gui -t "$pkgdir/usr/bin/"
+  install -Dm644 packaging/comrade.desktop -t "$pkgdir/usr/share/applications/"
   install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
 }

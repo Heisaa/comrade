@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=comrade
+GenericName=Teams Chat
+Comment=Microsoft Teams chats, on the Microsoft Graph API
+Exec=comrade-gui
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=Teams;Microsoft;Chat;
+# The window's app_id, so the desktop matches its windows to this entry.
+StartupWMClass=comrade

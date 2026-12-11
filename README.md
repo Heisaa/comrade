@@ -292,16 +292,24 @@ cargo run --release -p comrade-gui --example demo
 
 ## Install on Arch Linux
 
-`packaging/arch/PKGBUILD` builds a `comrade-git` package from this
-repository, from the commit checked out here (so commit first):
+`packaging/arch/PKGBUILD` builds two packages from this repository, from the
+commit checked out here (so commit first): `comrade-git`, the terminal, and
+`comrade-gui-git`, the desktop window.
 
 ```sh
 cd packaging/arch
 makepkg -si
 ```
 
-It installs `/usr/bin/comrade`, with this README in `/usr/share/doc/comrade/`
-and the licenses in `/usr/share/licenses/comrade-git/`.
+`comrade-git` installs `/usr/bin/comrade`, with this README in
+`/usr/share/doc/comrade/` and the licenses in
+`/usr/share/licenses/comrade-git/`. `comrade-gui-git` installs
+`/usr/bin/comrade-gui` and a launcher entry, `comrade`, in your desktop's
+menu; it needs `comrade-git` from the same build, since both read the same
+cache. To install only the terminal, build with `makepkg -s` and install its
+package alone with `sudo pacman -U comrade-git-<version>-<arch>.pkg.tar.zst`. The build
+needs Rust 1.100 or newer and takes several minutes the first time, for the
+window's GPUI.
 Run `makepkg -si` again after new commits to update. Then set comrade up as
 in [Try it](#try-it), and Tailscale as in [Live updates](#live-updates).
 Optional packages: `tailscale` for live updates, a Secret Service such as
