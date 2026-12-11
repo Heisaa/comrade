@@ -83,9 +83,20 @@ and set your status in Teams.
    (or take it away), and the messages or the compose box to move there;
    right-click a message to react to it. The wheel scrolls the messages and
    goes through the lists.
-   While comrade has the mouse, hold Shift to select text with it (most
-   terminals; Option in iTerm2). `mouse = false` in the config leaves the
-   mouse to the terminal.
+
+   Drag over the messages to select their text, across as many lines as you
+   like and without the chat list beside them. Letting go copies it, to the
+   clipboard and to the primary selection (for a middle click), so there's
+   no Ctrl+Shift+C. Message text comes without the indent before it; times
+   and names stay, and lines break where they do on screen. Dragging past
+   the top or bottom scrolls, and a click clears the selection. A click on a
+   link opens it when you let go, so a drag can start on one. comrade copies
+   with `wl-copy` on Wayland or `xclip` on X; without them, or over SSH, it
+   asks the terminal to (OSC 52, which most terminals do; in tmux it takes
+   `set -g set-clipboard on`).
+   To select with the terminal instead, hold Shift (most terminals; Option
+   in iTerm2). `mouse = false` in the config leaves the mouse to the
+   terminal.
 
    `◆` marks group chats and `▷` meeting chats; `●` and a count mark unread
    messages, and `@` before the count means one of them mentions you (or
@@ -297,7 +308,8 @@ Optional packages: `tailscale` for live updates, a Secret Service such as
 `gnome-keyring` or `keepassxc` to keep the sign-in in a keyring, a
 notification daemon (`mako`, `dunst`, or your desktop's own) for desktop
 notifications, `xdg-utils` to open images from messages, and
-`wl-clipboard` (Wayland) or `xclip` (X) to paste images into messages.
+`wl-clipboard` (Wayland) or `xclip` (X) to copy selected text and paste
+images into messages.
 
 ## Keys
 

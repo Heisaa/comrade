@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 comrade-core.workspace = true
+base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true

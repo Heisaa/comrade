@@ -142,6 +142,57 @@ impl MessageLines {
     pub fn last_line(&self) -> Option<usize> {
         (self.start + usize::from(self.area.height)).checked_sub(2)
     }
+
+    /// Where the lines are on screen.
+    pub fn area(&self) -> Rect {
+        self.area
+    }
+
+    /// The rendered line and column nearest `at`, of `count` rendered
+    /// lines, for a selection: above the lines it's the start of the first
+    /// one shown, below them (or on a message still being sent) the end of
+    /// the last.
+    pub fn spot_near(&self, at: Position, count: usize) -> Option<Spot> {
+        let last = count.checked_sub(1)?;
+        let area = self.area;
+        let bottom = area.height.checked_sub(1)?;
+        let (row, col) = if at.y < area.y {
+            (0, 0)
+        } else if at.y > area.y + bottom {
+            (bottom, usize::MAX)
+        } else {
+            (at.y - area.y, usize::from(at.x.saturating_sub(area.x)))
+        };
+        Some(match (self.start + usize::from(row)).checked_sub(1) {
+            // The line above the messages.
+            None => (0, 0),
+            Some(line) if line > last => (last, usize::MAX),
+            Some(line) => (line, col),
+        })
+    }
+}
+
+/// A place in the rendered lines: a line, and a column from the pane's
+/// left edge.
+pub type Spot = (usize, usize);
+
+/// Text selected in the messages with the mouse, from where the drag
+/// started to where it is; the cells at both ends are in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: Spot,
+    pub head: Spot,
+}
+
+impl Selection {
+    /// Its ends, the earlier first.
+    fn ends(&self) -> (Spot, Spot) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
 }
 
 /// Something in the messages that a click opens.
@@ -224,6 +275,88 @@ impl Rendered {
         let i = self.starts.iter().position(|(m, _)| m == id)?;
         let end = self.starts.get(i + 1).map_or(self.lines.len(), |s| s.1);
         Some((self.starts[i].1, end))
+    }
+
+    /// How many lines there are.
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// The columns of rendered line `line` that `selection` takes, from
+    /// and to (exclusive): only its text, without an empty gutter or the
+    /// space after it.
+    fn selected_cols(&self, line: usize, selection: &Selection) -> Option<(usize, usize)> {
+        let (first, last) = selection.ends();
+        if !(first.0..=last.0).contains(&line) {
+            return None;
+        }
+        let (start, end) = text_cols(self.lines.get(line)?);
+        let from = if line == first.0 {
+            first.1.max(start)
+        } else {
+            start
+        };
+        let to = if line == last.0 {
+            last.1.saturating_add(1).min(end)
+        } else {
+            end
+        };
+        (from < to).then_some((from, to))
+    }
+
+    /// The text `selection` takes, a line for each line: message text
+    /// without the indent before it (times and names stay), a day's
+    /// heading without its rule, and an image as "[image]".
+    pub fn selected_text(&self, selection: &Selection) -> String {
+        let (first, last) = selection.ends();
+        let last = last.0.min(self.lines.len().saturating_sub(1));
+        let mut out: Vec<String> = Vec::new();
+        for line in first.0..=last {
+            let blank = {
+                let (start, end) = text_cols(&self.lines[line]);
+                start == end
+            };
+            let image = self
+                .images
+                .iter()
+                .find(|i| (i.line..i.line + usize::from(i.rows)).contains(&line));
+            if let Some(image) = image
+                && blank
+            {
+                if line == image.line {
+                    out.push("[image]".into());
+                }
+                continue;
+            }
+            out.push(
+                self.selected_cols(line, selection)
+                    .map(|(from, to)| line_text(&self.lines[line], from, to))
+                    .unwrap_or_default(),
+            );
+        }
+        out.join("\n").trim_matches('\n').to_owned()
+    }
+
+    /// `selection` in `other`, these messages rendered again at the same
+    /// width: each end keeps its place in its message. `None` if one's
+    /// message is gone.
+    pub fn carry(&self, selection: &Selection, other: &Rendered) -> Option<Selection> {
+        let carry = |(line, col): Spot| {
+            // The message the line is in, or the first, for the day
+            // above it.
+            let i = self
+                .starts
+                .partition_point(|(_, first)| *first <= line)
+                .saturating_sub(1);
+            let (id, first) = self.starts.get(i)?;
+            let (_, now) = other.starts.iter().find(|(m, _)| m == id)?;
+            let line = (now + line).checked_sub(*first)?;
+            (line < other.lines.len()).then_some((line, col))
+        };
+        Some(Selection {
+            anchor: carry(selection.anchor)?,
+            head: carry(selection.head)?,
+        })
     }
 
     /// The link, image or reaction at column `col` of rendered line
@@ -733,18 +866,7 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             images.as_deref(),
         );
         let oldest_id = open.messages.first().map(|m| m.row.id.clone());
-        // Scrolled up and new lines arrived at the bottom: keep the view
-        // where it was. (Older messages arrive at the top, which already
-        // leaves it in place, and so does an image growing above.)
-        if let Some(old) = &open.rendered
-            && open.scroll > 0
-            && old.width == inner.width
-            && old.version != open.version
-            && old.oldest_id == oldest_id
-        {
-            open.scroll += lines.len().saturating_sub(old.lines.len());
-        }
-        open.rendered = Some(Rendered {
+        let rendered = Rendered {
             width: inner.width,
             version: open.version,
             highlight,
@@ -755,7 +877,26 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
             layout,
             images: slots,
             reactions,
-        });
+        };
+        if let Some(old) = &open.rendered {
+            // Scrolled up and new lines arrived at the bottom: keep the
+            // view where it was. (Older messages arrive at the top, which
+            // already leaves it in place, and so does an image growing
+            // above.)
+            if open.scroll > 0
+                && old.width == rendered.width
+                && old.version != rendered.version
+                && old.oldest_id == rendered.oldest_id
+            {
+                open.scroll += rendered.lines.len().saturating_sub(old.lines.len());
+            }
+            // The selection stays on its text, unless that's wrapped anew.
+            open.selection = open
+                .selection
+                .filter(|_| old.width == rendered.width)
+                .and_then(|s| old.carry(&s, &rendered));
+        }
+        open.rendered = Some(rendered);
     }
     let Some(rendered) = &open.rendered else {
         return;
@@ -811,6 +952,24 @@ fn draw_messages(frame: &mut Frame, area: Rect, ui: &mut Ui) {
     };
     frame.render_widget(Paragraph::new(visible), area);
     ui.areas.message_lines = Some(MessageLines { area, start });
+    if let Some(selection) = &open.selection {
+        // Drawn row n shows rendered line start + n - 1.
+        for row in 0..shown {
+            let Some((from, to)) = (start + usize::from(row))
+                .checked_sub(1)
+                .and_then(|line| rendered.selected_cols(line, selection))
+            else {
+                continue;
+            };
+            let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+            let x = area.x.saturating_add(to_u16(from));
+            let right = area.x.saturating_add(to_u16(to)).min(area.right());
+            let cells = Rect::new(x, area.y + row, right.saturating_sub(x), 1);
+            frame
+                .buffer_mut()
+                .set_style(cells, Style::new().add_modifier(Modifier::REVERSED));
+        }
+    }
     if hyperlinks {
         // Rendered line n is line n + 1 of what's drawn (the top line
         // comes first), and `start` of those are scrolled off.
@@ -1448,6 +1607,59 @@ fn mark(line: &mut Line<'static>) {
             Span::raw(" "),
         ],
     );
+}
+
+/// Where a rendered line's text is, from and to (exclusive) columns: after
+/// a gutter with nothing but space in it (or a highlighted message's bar),
+/// and for a day's heading, its rule and words.
+fn text_cols(line: &Line) -> (usize, usize) {
+    let (mut col, mut end) = (0, 0);
+    let (mut lead, mut gutter_blank, mut rule) = (None, true, false);
+    for g in line.styled_graphemes(Style::default()) {
+        let blank = g.symbol.trim().is_empty();
+        if col < INDENT && !blank && g.symbol != "▎" {
+            gutter_blank = false;
+        }
+        if lead.is_none() && !blank {
+            lead = Some(col);
+            rule = g.symbol == "─";
+        }
+        col += g.symbol.width();
+        if !blank {
+            end = col;
+        }
+    }
+    let start = match lead {
+        None => 0,
+        Some(lead) if rule => lead,
+        Some(_) if gutter_blank => INDENT,
+        Some(_) => 0,
+    };
+    (start.min(end), end)
+}
+
+/// The text in columns `from..to` of a rendered line, as copied: a
+/// highlighted message's bar in the gutter left out, and a day's rule
+/// leaving only its words.
+fn line_text(line: &Line, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for g in line.styled_graphemes(Style::default()) {
+        let width = g.symbol.width();
+        if col < to && col + width.max(1) > from {
+            out.push_str(if col < INDENT && g.symbol == "▎" {
+                " "
+            } else {
+                g.symbol
+            });
+        }
+        col += width;
+    }
+    if out.trim_start().starts_with('─') {
+        out.trim_matches(|c| c == '─' || c == ' ').to_owned()
+    } else {
+        out.trim_end().to_owned()
+    }
 }
 
 fn same_sender(a: &Sender, b: &Sender) -> bool {
@@ -2710,6 +2922,135 @@ mod tests {
         );
         assert_eq!(rendered.target_at(line, col("and")), None);
         assert_eq!(rendered.target_at(line + 1, col("this")), None);
+    }
+
+    fn rendered(content: Content, width: u16) -> Rendered {
+        Rendered {
+            width,
+            version: 0,
+            highlight: None,
+            oldest_id: None,
+            lines: content.lines,
+            starts: content.starts,
+            links: content.links,
+            layout: 0,
+            images: content.images,
+            reactions: content.reactions,
+        }
+    }
+
+    #[test]
+    fn selections_copy_the_text_without_the_indent() {
+        let _ = LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let day = 1_764_590_400_000; // 2025-12-01 12:00 UTC
+        let messages = vec![
+            message("1", robin(), day, "<p>first</p>"),
+            message("2", robin(), day + 60_000, "<p>日本語 wide</p><p>two</p>"),
+            message("3", Sender::System, day + 120_000, ""),
+            message("4", robin(), day + 86_400_000, "<p>next day</p>"),
+        ];
+        let all = rendered(render_with_images(&messages, 60, Some("2"), None), 60);
+        let lines = text(&all.lines);
+        let at = |s: &str| {
+            let line = lines.iter().position(|l| l.contains(s)).unwrap();
+            (line, lines[line][..lines[line].find(s).unwrap()].width())
+        };
+        let select = |anchor, head| all.selected_text(&Selection { anchor, head });
+
+        // Everything: times and names stay, the indent and the bar beside
+        // the highlighted message go, and a day's rule leaves its words.
+        let end = (lines.len() - 1, usize::MAX);
+        assert_eq!(
+            select((0, 0), end),
+            "Monday 1 December 2025\n\
+             12:00  Robin Kline\n\
+             first\n\
+             日本語 wide\n\
+             two\n\
+             \n\
+             12:02  · Robin added Megan\n\
+             \n\
+             Tuesday 2 December 2025\n\
+             12:00  Robin Kline\n\
+             next day",
+            "{lines:#?}"
+        );
+        // Both ends' cells are in it, either way round, and a wide
+        // character is in it from either of its two.
+        let (line, col) = at("本");
+        assert_eq!(select((line, col + 1), at("wide")), "本語 w");
+        assert_eq!(select(at("wide"), (line, col + 1)), "本語 w");
+        assert_eq!(select((line, col + 1), (line, col + 3)), "本語");
+        // From past a line's end: the next starts at its text.
+        assert_eq!(select((at("first").0, 50), at("日本")), "日");
+        // Nothing but space selected: nothing.
+        assert_eq!(select((at("first").0, 50), (at("first").0, 55)), "");
+
+        // Older messages load above: the selection stays on its text.
+        let newer = rendered(render_with_images(&messages[2..], 60, None, None), 60);
+        let selection = Selection {
+            anchor: (
+                text(&newer.lines)
+                    .iter()
+                    .position(|l| l.contains("next"))
+                    .unwrap(),
+                7,
+            ),
+            head: (newer.lines.len() - 1, 10),
+        };
+        assert_eq!(newer.selected_text(&selection), "next");
+        let carried = newer.carry(&selection, &all).unwrap();
+        assert_eq!(all.selected_text(&carried), "next");
+        assert_eq!(carried.anchor, (at("next").0, 7));
+    }
+
+    #[test]
+    fn images_drawn_in_rows_copy_as_one_line() {
+        let line =
+            |s: &str| Line::from(vec![Span::raw(" ".repeat(INDENT)), Span::raw(s.to_owned())]);
+        let rendered = Rendered {
+            width: 40,
+            version: 0,
+            highlight: None,
+            oldest_id: None,
+            lines: vec![line("above"), line(""), line(""), line(""), line("below")],
+            starts: vec![("1".into(), 0)],
+            links: Vec::new(),
+            layout: 0,
+            images: vec![ImageSlot {
+                line: 1,
+                col: INDENT,
+                rows: 3,
+                url: "https://example.com/a.png".into(),
+                want: Want::Fit { max_cols: 0 },
+            }],
+            reactions: Vec::new(),
+        };
+        let all = Selection {
+            anchor: (0, 0),
+            head: (4, usize::MAX),
+        };
+        assert_eq!(rendered.selected_text(&all), "above\n[image]\nbelow");
+    }
+
+    #[test]
+    fn spots_near_the_lines() {
+        // Rows 5 to 9 show rendered lines 2 to 6 (the line above the
+        // messages is drawn line 0).
+        let lines = MessageLines {
+            area: Rect::new(10, 5, 30, 5),
+            start: 3,
+        };
+        let near = |x, y| lines.spot_near(Position::new(x, y), 6);
+        assert_eq!(near(14, 6), Some((3, 4)));
+        assert_eq!(near(14, 2), Some((2, 0)), "above: the first line's start");
+        assert_eq!(
+            near(14, 12),
+            Some((5, usize::MAX)),
+            "below: the last line's end"
+        );
+        assert_eq!(near(2, 6), Some((3, 0)), "left of it");
+        assert_eq!(lines.spot_near(Position::new(14, 6), 0), None);
     }
 
     fn robin() -> Sender {

@@ -1,6 +1,8 @@
-//! Images from the clipboard, to send: read with `wl-paste` on Wayland or
-//! `xclip` on X, as PNG, JPEG or GIF (other images become PNG, and ones too
-//! big for Teams JPEG).
+//! The clipboard: images read from it to send, with `wl-paste` on Wayland
+//! or `xclip` on X, as PNG, JPEG or GIF (other images become PNG, and ones
+//! too big for Teams JPEG); and text selected in the messages put on it,
+//! with `wl-copy` or `xclip`, or by the terminal (OSC 52) where neither
+//! can, as over SSH.
 
 use std::io::Cursor;
 
@@ -23,6 +25,40 @@ pub async fn image() -> Pasted {
     tokio::task::spawn_blocking(move || picture(bytes, &kind))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// What became of text to copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Copied {
+    /// It's on the clipboard, and in the primary selection.
+    Done,
+    /// Nothing here could copy it (no Wayland or X, as over SSH; no
+    /// wl-copy or xclip; or one that failed, as with a display left over in
+    /// tmux): for the terminal to, with [`osc52`].
+    ToTerminal(String),
+}
+
+/// Put `text` on the clipboard, and in the primary selection for a middle
+/// click, with `wl-copy` on Wayland or `xclip` on X.
+pub async fn copy(text: String) -> Copied {
+    let Ok(tool) = Tool::here() else {
+        return Copied::ToTerminal(text);
+    };
+    if let Err(e) = tool.put(&text, false).await {
+        tracing::info!("copying through the terminal instead: {e}");
+        return Copied::ToTerminal(text);
+    }
+    // The primary selection is a bonus; the clipboard has it already.
+    let _ = tool.put(&text, true).await;
+    Copied::Done
+}
+
+/// OSC 52: the terminal puts `text` on the clipboard. Most terminals do,
+/// over SSH too; inside tmux it takes `set -g set-clipboard on`.
+pub fn osc52(text: &str) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    format!("\x1b]52;c;{encoded}\x07")
 }
 
 /// The program that reads the clipboard here.
@@ -64,6 +100,39 @@ impl Tool {
             Tool::Xclip => &["-selection", "clipboard", "-t", kind, "-o"],
         };
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Put `text` on the clipboard (or the primary selection) with
+    /// wl-copy or xclip. Each stays behind in a process of its own to hold
+    /// it, so there's nothing to wait for but the first one's exit.
+    async fn put(self, text: &str, primary: bool) -> std::io::Result<()> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let (program, args): (&str, &[&str]) = match (self, primary) {
+            (Tool::WlPaste, false) => ("wl-copy", &[]),
+            (Tool::WlPaste, true) => ("wl-copy", &["--primary"]),
+            (Tool::Xclip, false) => ("xclip", &["-selection", "clipboard"]),
+            (Tool::Xclip, true) => ("xclip", &["-selection", "primary"]),
+        };
+        let mut child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+        let Ok(status) = waited else {
+            return Err(std::io::Error::other(format!("{program} didn't answer")));
+        };
+        if status?.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("{program} failed")))
+        }
     }
 
     async fn run(self, args: &[String]) -> Result<Vec<u8>, String> {
@@ -218,6 +287,11 @@ mod tests {
 
         let err = picture(b"not an image".to_vec(), "image/x-foo").unwrap_err();
         assert_eq!(err, "comrade can't send a image/x-foo image.");
+    }
+
+    #[test]
+    fn the_terminal_copies_with_osc_52() {
+        assert_eq!(osc52("hi\nthere"), "\x1b]52;c;aGkKdGhlcmU=\x07");
     }
 
     #[test]

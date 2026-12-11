@@ -17,8 +17,8 @@ optdepends=(
   'org.freedesktop.secrets: keep the sign-in in a keyring (GNOME Keyring, KeePassXC, KWallet) rather than a file'
   'notification-daemon: desktop notifications for new messages'
   'xdg-utils: open the browser to sign in, and images from messages'
-  'wl-clipboard: paste images into messages on Wayland'
-  'xclip: paste images into messages on X'
+  'wl-clipboard: copy selected text, and paste images into messages, on Wayland'
+  'xclip: copy selected text, and paste images into messages, on X'
 )
 provides=('comrade')
 conflicts=('comrade')

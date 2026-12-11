@@ -33,8 +33,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::App;
-use crate::clipboard::{self, Pasted};
-use crate::draw::{self, Areas, Rendered, Target};
+use crate::clipboard::{self, Copied, Pasted};
+use crate::draw::{self, Areas, Rendered, Selection, Spot, Target};
 use crate::images::{Encoded, Images};
 use crate::keys::{Action, Context, Keymap};
 
@@ -106,6 +106,11 @@ pub struct Ui {
     drafts: HashMap<String, Saved>,
     /// Images read from the clipboard come back here, for a chat.
     clipboard: Option<UnboundedSender<(String, Pasted)>>,
+    /// The left button went down on the messages, here and on this spot:
+    /// a click there acts when it comes up, unless it dragged a selection.
+    pressed: Option<(Position, Spot)>,
+    /// Text selected in the messages, for the event loop to copy.
+    to_copy: Option<String>,
     notifier: Option<Arc<DesktopNotifier>>,
     /// Chats with a desktop notification showing.
     notified: HashSet<String>,
@@ -131,6 +136,8 @@ pub struct OpenChat {
     pub jump_to: Option<String>,
     /// Mark this message (a search hit).
     pub highlight: Option<String>,
+    /// Text selected with the mouse.
+    pub selection: Option<Selection>,
     /// Its members but you: who you can mention.
     pub members: Vec<Person>,
     older_requested: bool,
@@ -476,6 +483,7 @@ impl OpenChat {
             wants_older: false,
             jump_to: None,
             highlight: None,
+            selection: None,
             members: Vec::new(),
             older_requested: false,
             mark_read_sent: false,
@@ -579,10 +587,10 @@ pub async fn run(app: App, paths: &Paths) -> Result<()> {
 /// Lines the wheel scrolls the messages by, per step.
 const WHEEL_LINES: usize = 3;
 
-/// Report clicks and the wheel (1000), in SGR form (1006), but not every
-/// move of the mouse.
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+/// Report clicks, the wheel and moves while a button is down (1002, for
+/// selecting), in SGR form (1006), but not every move of the mouse.
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
 
 /// Push and pop the window title (XTWINOPS 22 and 23).
 const SAVE_TITLE: &str = "\x1b[22;0t";
@@ -614,6 +622,7 @@ async fn event_loop(
     ui.keys = keys;
     let (pasted_tx, mut pasted) = tokio::sync::mpsc::unbounded_channel();
     ui.clipboard = Some(pasted_tx);
+    let (copied_tx, mut copied) = tokio::sync::mpsc::unbounded_channel();
     let mut encoded = None;
     if let Some((images, done)) = images {
         ui.images = Some(images);
@@ -643,6 +652,13 @@ async fn event_loop(
                 None => return Err(Error::Push("the core stopped".into())),
             },
             Some((chat_id, result)) = pasted.recv() => ui.on_pasted(&chat_id, result),
+            Some(result) = copied.recv() => {
+                if let Copied::ToTerminal(text) = &result {
+                    let mut stdout = std::io::stdout();
+                    let _ = write!(stdout, "{}", clipboard::osc52(text)).and_then(|()| stdout.flush());
+                }
+                ui.on_copied(result);
+            },
             Some(done) = async {
                 match &mut encoded {
                     Some(rx) => rx.recv().await,
@@ -655,6 +671,12 @@ async fn event_loop(
             },
             _ = terminate.recv() => return Ok(()),
             _ = hangup.recv() => return Ok(()),
+        }
+        if let Some(text) = ui.to_copy.take() {
+            let done = copied_tx.clone();
+            tokio::spawn(async move {
+                let _ = done.send(clipboard::copy(text).await);
+            });
         }
         if ui.quit {
             return Ok(());
@@ -737,6 +759,8 @@ impl Ui {
             sign_in: None,
             notice: None,
             clipboard: None,
+            pressed: None,
+            to_copy: None,
             pending: Vec::new(),
             push: None,
             sync: None,
@@ -1005,8 +1029,18 @@ impl Ui {
             MouseEventKind::ScrollDown => self.wheel(at, false, api),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.error = None;
-                self.click(at, api);
+                self.notice = None;
+                if let Some(open) = &mut self.open {
+                    open.selection = None;
+                }
+                // On the messages, a drag selects: wait and see.
+                self.pressed = self.spot_at(at).map(|spot| (at, spot));
+                if self.pressed.is_none() {
+                    self.click(at, api);
+                }
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag(at, api),
+            MouseEventKind::Up(MouseButton::Left) => self.release(at, api),
             // On a message: pick it to react to.
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some(id) = self.message_at(at) {
@@ -1017,6 +1051,77 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    /// The spot in the messages at `at`, where a selection can start:
+    /// not while something is open over them.
+    fn spot_at(&self, at: Position) -> Option<Spot> {
+        if self.statuses.is_some() || self.picking.is_some() || self.links.is_some() {
+            return None;
+        }
+        let lines = self.areas.message_lines?;
+        let count = self.open.as_ref()?.rendered.as_ref()?.line_count();
+        lines
+            .area()
+            .contains(at)
+            .then(|| lines.spot_near(at, count))
+            .flatten()
+    }
+
+    /// Dragging from the messages selects their text; past their top or
+    /// bottom, it scrolls a line each move.
+    fn drag(&mut self, at: Position, api: &Api) {
+        let (Some((_, anchor)), Some(lines)) = (self.pressed, self.areas.message_lines) else {
+            return;
+        };
+        let area = lines.area();
+        if at.y < area.y {
+            self.scroll(Action::Up, api);
+        } else if at.y >= area.bottom() {
+            self.scroll(Action::Down, api);
+        }
+        let Some(open) = &mut self.open else { return };
+        let Some(rendered) = &open.rendered else {
+            return;
+        };
+        if let Some(head) = lines.spot_near(at, rendered.line_count()) {
+            let anchor = open.selection.map_or(anchor, |s| s.anchor);
+            open.selection = Some(Selection { anchor, head });
+        }
+    }
+
+    /// The button came up: copy what a drag selected, or click where it
+    /// went down.
+    fn release(&mut self, at: Position, api: &Api) {
+        let Some((pressed, _)) = self.pressed.take() else {
+            return;
+        };
+        let Some(open) = &mut self.open else { return };
+        let Some(selection) = open.selection else {
+            self.click(pressed, api);
+            return;
+        };
+        let Some(rendered) = &open.rendered else {
+            return;
+        };
+        let head = self
+            .areas
+            .message_lines
+            .and_then(|lines| lines.spot_near(at, rendered.line_count()))
+            .unwrap_or(selection.head);
+        let selection = Selection { head, ..selection };
+        let text = rendered.selected_text(&selection);
+        if text.is_empty() {
+            open.selection = None;
+        } else {
+            open.selection = Some(selection);
+            self.to_copy = Some(text);
+        }
+    }
+
+    /// Selected text was copied (or sent to the terminal to copy).
+    pub fn on_copied(&mut self, _: Copied) {
+        self.notice = Some("Copied.".into());
     }
 
     /// The message drawn at `at`.
@@ -2409,6 +2514,7 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         let click = |column, row| mouse(MouseEventKind::Down(MouseButton::Left), column, row);
+        let release = |column, row| mouse(MouseEventKind::Up(MouseButton::Left), column, row);
         let up = |column, row| mouse(MouseEventKind::ScrollUp, column, row);
         let down = |column, row| mouse(MouseEventKind::ScrollDown, column, row);
         // Where `text` is drawn.
@@ -2454,13 +2560,17 @@ mod tests {
         let buffer = draw(&mut ui);
         while sent.try_recv().is_ok() {}
 
-        // A link opens, and you stay where you were.
+        // A link opens when the button comes up (it could have been a
+        // drag), and you stay where you were.
         let (x, y) = find(&buffer, "the PR");
         ui.on_mouse(click(x + 2, y), &api);
+        assert!(sent.try_recv().is_err());
+        ui.on_mouse(release(x + 2, y), &api);
         assert_eq!(sent.try_recv().unwrap(), Command::Open { url: pr.into() });
         assert_eq!(ui.focus, Focus::Compose);
         // Beside it: nothing opens, and the messages get the focus.
         ui.on_mouse(click(x - 2, y), &api);
+        ui.on_mouse(release(x - 2, y), &api);
         assert!(sent.try_recv().is_err());
         assert_eq!(ui.focus, Focus::Messages);
 
@@ -2496,6 +2606,111 @@ mod tests {
             ui.open.as_ref().unwrap().id,
             "b",
             "the click only closed it"
+        );
+    }
+
+    #[tokio::test]
+    async fn dragging_selects_text_to_copy() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+        use ratatui::style::Modifier;
+
+        let _ = crate::LOCAL_OFFSET.set(time::UtcOffset::UTC);
+        let (api, mut sent) = Api::detached();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut draw = |ui: &mut Ui| {
+            terminal.draw(|f| draw::draw(f, ui)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let mouse = |kind, (column, row): (u16, u16)| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = |at| mouse(MouseEventKind::Down(MouseButton::Left), at);
+        let drag = |at| mouse(MouseEventKind::Drag(MouseButton::Left), at);
+        let release = |at| mouse(MouseEventKind::Up(MouseButton::Left), at);
+        let find = |buffer: &Buffer, text: &str| {
+            (0..buffer.area.height)
+                .find_map(|y| {
+                    let row: String = (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol().to_owned())
+                        .collect();
+                    let x = row.find(text)?;
+                    Some((row[..x].chars().count() as u16, y))
+                })
+                .unwrap_or_else(|| panic!("{text:?} isn't drawn"))
+        };
+        // What's drawn reversed on row `y`, right of the chat list (30
+        // columns wide here).
+        let reversed = |buffer: &Buffer, y: u16| -> String {
+            (30..buffer.area.width)
+                .filter(|&x| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect()
+        };
+
+        let mut ui = Ui::new();
+        ui.chats = vec![chat("a")];
+        ui.open = Some(OpenChat::new("a".into()));
+        ui.focus = Focus::Compose;
+        let pr = "https://github.com/o/r/pull/1";
+        let open = ui.open.as_mut().unwrap();
+        open.messages = vec![
+            message("1", 1000, false, "<p>first line<br>second line</p>"),
+            message(
+                "2",
+                2000,
+                false,
+                &format!(r#"<p>See <a href="{pr}">the PR</a></p>"#),
+            ),
+        ];
+        open.version += 1;
+        let buffer = draw(&mut ui);
+        while sent.try_recv().is_ok() {}
+
+        // From "line" on the first line to "second": the chat list and the
+        // indent stay out.
+        let (x, y) = find(&buffer, "first line");
+        ui.on_mouse(down((x + 6, y)), &api);
+        ui.on_mouse(drag((x + 2, y + 1)), &api);
+        ui.on_mouse(drag((x + 5, y + 1)), &api);
+        let buffer = draw(&mut ui);
+        assert_eq!(reversed(&buffer, y), "line");
+        assert_eq!(reversed(&buffer, y + 1), "second");
+        ui.on_mouse(release((x + 5, y + 1)), &api);
+        assert_eq!(ui.to_copy.take().as_deref(), Some("line\nsecond"));
+        assert_eq!(ui.focus, Focus::Compose, "you can go on writing");
+        ui.on_copied(Copied::Done);
+        assert_eq!(ui.notice.as_deref(), Some("Copied."));
+
+        // It stays on its text when a message arrives, and goes with the
+        // next click.
+        let open = ui.open.as_mut().unwrap();
+        open.messages
+            .push(message("3", 3000, false, "<p>newer</p>"));
+        open.version += 1;
+        let buffer = draw(&mut ui);
+        let (_, moved) = find(&buffer, "second line");
+        assert_eq!(reversed(&buffer, moved), "second");
+        ui.on_mouse(down((x, moved)), &api);
+        ui.on_mouse(release((x, moved)), &api);
+        assert!(ui.open.as_ref().unwrap().selection.is_none());
+        assert_eq!(ui.focus, Focus::Messages, "a click without a drag");
+
+        // A drag from a link selects rather than opens it; past the bottom
+        // it takes the last line to its end.
+        let buffer = draw(&mut ui);
+        let (x, y) = find(&buffer, "the PR");
+        ui.on_mouse(down((x, y)), &api);
+        ui.on_mouse(drag((x + 1, y)), &api);
+        ui.on_mouse(release((x + 1, 23)), &api);
+        assert!(sent.try_recv().is_err(), "nothing opened");
+        assert_eq!(
+            ui.to_copy.take().as_deref(),
+            Some("the PR (github.com)\nnewer")
         );
     }
 
@@ -2615,7 +2830,9 @@ mod tests {
 
         // A click on a reaction under a message: yours goes.
         let buffer = draw(&mut ui);
-        ui.on_mouse(mouse(left, find(&buffer, "👍")), &api);
+        let thumb = find(&buffer, "👍");
+        ui.on_mouse(mouse(left, thumb), &api);
+        ui.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), thumb), &api);
         assert_eq!(sent.try_recv().unwrap(), react("2", "👍", false));
     }
 
